@@ -11,12 +11,12 @@ use std::{fmt, io};
 use devices::DeviceType;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use devices::fdt::DeviceInfoForFDT;
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use devices::legacy::IrqChip;
+use devices::virtio::{MmioTransport, VirtioDevice};
 use kernel::cmdline as kernel_cmdline;
 use kvm_ioctls::{IoEventAddress, VmFd};
-#[cfg(target_arch = "aarch64")]
 use utils::eventfd::EventFd;
+use vm_memory::GuestMemoryMmap;
 
 use crate::vmm::device_manager::irq::{IrqAllocator, IrqsExhausted};
 
@@ -89,6 +89,8 @@ pub struct MMIODeviceManager {
     pub bus: devices::Bus,
     mmio_base: u64,
     irqs: IrqAllocator,
+    #[cfg(target_arch = "x86_64")]
+    shared_irq: Option<(u32, Arc<EventFd>)>,
     device_info: Vec<(DeviceType, MMIODeviceInfo)>,
 }
 
@@ -101,6 +103,8 @@ impl MMIODeviceManager {
         MMIODeviceManager {
             mmio_base: *mmio_base,
             irqs,
+            #[cfg(target_arch = "x86_64")]
+            shared_irq: None,
             bus: devices::Bus::new(),
             device_info: Vec::new(),
         }
@@ -123,14 +127,36 @@ impl MMIODeviceManager {
         Ok(())
     }
 
-    /// Register an already created MMIO device to be used via MMIO transport.
+    /// Register a virtio device with its manager-owned interrupt route.
     pub fn register_mmio_device(
         &mut self,
         vm: &VmFd,
-        mut mmio_device: devices::virtio::MmioTransport,
+        memory: GuestMemoryMmap,
+        intc: IrqChip,
+        device: Arc<Mutex<dyn VirtioDevice>>,
         type_id: u32,
     ) -> Result<(u64, u32)> {
-        let irq = self.irqs.alloc()?;
+        #[cfg(target_arch = "x86_64")]
+        let (irq, event, register, shared) = match &self.shared_irq {
+            Some((irq, event)) => (*irq, event.clone(), false, true),
+            None => {
+                let (irq, last) = self.irqs.alloc_with_last()?;
+                (
+                    irq,
+                    Arc::new(EventFd::new(0).map_err(Error::EventFd)?),
+                    true,
+                    last,
+                )
+            }
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let (irq, event, register) = (
+            self.irqs.alloc()?,
+            Arc::new(EventFd::new(0).map_err(Error::EventFd)?),
+            true,
+        );
+        let mut mmio_device =
+            MmioTransport::with_interrupt_event(memory, intc, device, event.clone())?;
 
         for (i, queue_evt) in mmio_device.queue_evts().iter().enumerate() {
             if mmio_device.queue_is_sync(i) {
@@ -144,8 +170,14 @@ impl MMIODeviceManager {
                 .map_err(Error::RegisterIoEvent)?;
         }
 
-        vm.register_irqfd(mmio_device.interrupt_evt(), irq)
-            .map_err(Error::RegisterIrqFd)?;
+        if register {
+            vm.register_irqfd(&event, irq)
+                .map_err(Error::RegisterIrqFd)?;
+            #[cfg(target_arch = "x86_64")]
+            if shared {
+                self.shared_irq = Some((irq, event));
+            }
+        }
 
         mmio_device.set_irq_line(irq);
 
@@ -315,8 +347,8 @@ impl DeviceInfoForFDT for MMIODeviceInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::super::builder;
-    use super::*;
+    use crate::vmm::builder;
+    use crate::vmm::device_manager::kvm::mmio::*;
     use arch;
     use devices::legacy::DummyIrqChip;
     #[cfg(target_arch = "aarch64")]
@@ -351,10 +383,13 @@ mod tests {
             _cmdline: &mut kernel_cmdline::Cmdline,
             type_id: u32,
         ) -> Result<u64> {
-            let mmio_device =
-                devices::virtio::MmioTransport::new(guest_mem, DummyIrqChip::new().into(), device)
-                    .unwrap();
-            let (mmio_base, _irq) = self.register_mmio_device(vm, mmio_device, type_id)?;
+            let (mmio_base, _irq) = self.register_mmio_device(
+                vm,
+                guest_mem,
+                DummyIrqChip::new().into(),
+                device,
+                type_id,
+            )?;
             #[cfg(target_arch = "x86_64")]
             self.add_device_to_cmdline(_cmdline, mmio_base, _irq)?;
             Ok(mmio_base)
@@ -470,21 +505,28 @@ mod tests {
                 )
                 .unwrap();
         }
-        assert_eq!(
-            format!(
-                "{}",
-                device_manager
-                    .register_virtio_device(
-                        vm.fd(),
-                        guest_mem,
-                        Arc::new(Mutex::new(DummyDevice::new())),
-                        &mut cmdline,
-                        0,
-                    )
-                    .unwrap_err()
-            ),
-            "no more IRQs are available".to_string()
+        #[cfg(target_arch = "x86_64")]
+        let (irq, event) = device_manager.shared_irq.clone().unwrap();
+        let extra = device_manager.register_virtio_device(
+            vm.fd(),
+            guest_mem,
+            Arc::new(Mutex::new(DummyDevice::new())),
+            &mut cmdline,
+            0,
         );
+        #[cfg(target_arch = "x86_64")]
+        {
+            extra.unwrap();
+            assert_eq!(irq, arch::IRQ_MAX);
+            assert_eq!(device_manager.device_info.last().unwrap().1._irq, irq);
+            assert!(Arc::ptr_eq(
+                &event,
+                &device_manager.shared_irq.as_ref().unwrap().1
+            ));
+            vm.fd().unregister_irqfd(&event, irq).unwrap();
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        assert!(matches!(extra, Err(Error::IrqsExhausted)));
     }
 
     #[test]

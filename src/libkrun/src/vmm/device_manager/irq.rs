@@ -41,17 +41,32 @@ impl IrqAllocator {
 
     /// Allocate the next free IRQ.
     pub fn alloc(&self) -> Result<u32, IrqsExhausted> {
-        self.remaining
-            .lock()
-            .expect("Poisoned IRQ allocator lock")
-            .next()
-            .ok_or(IrqsExhausted)
+        self.alloc_with_last().map(|(irq, _)| irq)
+    }
+
+    // PCI and MMIO draw from the same pool. Only the manager that actually
+    // acquired the last free line may reuse it for further transports.
+    pub(crate) fn alloc_with_last(&self) -> Result<(u32, bool), IrqsExhausted> {
+        let mut remaining = self.remaining.lock().map_err(|_| IrqsExhausted)?;
+        let irq = remaining.next().ok_or(IrqsExhausted)?;
+        Ok((irq, remaining.len() == 0))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::vmm::device_manager::irq::*;
+
+    #[test]
+    fn last_line_respects_reservations_and_other_managers() {
+        let mmio = IrqAllocator::new(5, 9, &[7, 9]);
+        let pci = mmio.clone();
+        assert_eq!(mmio.alloc_with_last(), Ok((5, false)));
+        assert_eq!(pci.alloc(), Ok(6));
+        assert_eq!(mmio.alloc_with_last(), Ok((8, true)));
+        assert_eq!(pci.alloc(), Err(IrqsExhausted));
+        assert_eq!(mmio.alloc_with_last(), Err(IrqsExhausted));
+    }
 
     #[test]
     fn test_alloc_sequential() {

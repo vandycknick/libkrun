@@ -195,9 +195,7 @@ mod tests {
     use super::*;
     use crate::vmm::device_manager::mmio::MMIODeviceManager;
     use devices::legacy::{DummyIrqChip, KvmIoapic};
-    use devices::virtio::{
-        ActivateResult, DeviceQueue, InterruptTransport, MmioTransport, QueueConfig,
-    };
+    use devices::virtio::{ActivateResult, DeviceQueue, InterruptTransport, QueueConfig};
     use vm_memory::GuestAddress;
 
     /// VIRTIO_F_VERSION_1 feature bit, required by the PCI transport.
@@ -272,13 +270,15 @@ mod tests {
 
         // Same order as build_microvm(): an MMIO device (the RTC) is attached
         // before the PCI devices.
-        let transport = MmioTransport::new(
-            guest_mem.clone(),
-            DummyIrqChip::new().into(),
-            dummy_device(),
-        )
-        .unwrap();
-        let (_, mmio_irq) = mmio.register_mmio_device(vm.fd(), transport, 0).unwrap();
+        let (_, mmio_irq) = mmio
+            .register_mmio_device(
+                vm.fd(),
+                guest_mem.clone(),
+                DummyIrqChip::new().into(),
+                dummy_device(),
+                0,
+            )
+            .unwrap();
         let first = pci
             .register_virtio_device(vm.fd_shared(), guest_mem.clone(), dummy_device())
             .unwrap();

@@ -70,7 +70,7 @@ struct MmioInterruptInner {
     // the line because it last observed `status == 0`), leaving the line low
     // while `status` is non-zero.
     status: Mutex<usize>,
-    event: EventFd,
+    event: Arc<EventFd>,
     intc: IrqChip,
     irq_line: Mutex<Option<u32>>,
 }
@@ -80,13 +80,18 @@ struct MmioInterrupt(Arc<MmioInterruptInner>);
 
 impl MmioInterrupt {
     fn new(intc: IrqChip, log_target: String) -> Result<Self, CreateMmioTransportError> {
-        Ok(Self(Arc::new(MmioInterruptInner {
+        let event = EventFd::new(0).map_err(CreateMmioTransportError::CreateInterruptEventFd)?;
+        Ok(Self::with_event(intc, log_target, Arc::new(event)))
+    }
+
+    fn with_event(intc: IrqChip, log_target: String, event: Arc<EventFd>) -> Self {
+        Self(Arc::new(MmioInterruptInner {
             log_target,
             status: Mutex::new(0),
-            event: EventFd::new(0).map_err(CreateMmioTransportError::CreateInterruptEventFd)?,
+            event,
             intc,
             irq_line: Mutex::new(None),
-        })))
+        }))
     }
 
     fn device_interrupt(&self) -> InterruptTransport {
@@ -190,6 +195,17 @@ impl MmioTransport {
         intc: IrqChip,
         device: Arc<Mutex<dyn VirtioDevice>>,
     ) -> Result<MmioTransport, CreateMmioTransportError> {
+        let event = EventFd::new(0).map_err(CreateMmioTransportError::CreateInterruptEventFd)?;
+        Self::with_interrupt_event(mem, intc, device, Arc::new(event))
+    }
+
+    /// Only the notifier is shared. Each device owns its status and ACKs.
+    pub fn with_interrupt_event(
+        mem: GuestMemoryMmap,
+        intc: IrqChip,
+        device: Arc<Mutex<dyn VirtioDevice>>,
+        event: Arc<EventFd>,
+    ) -> Result<MmioTransport, CreateMmioTransportError> {
         let device_name = device
             .try_lock()
             .expect("Mutex of VirtioDevice should not be locked when calling MmioTransport::new")
@@ -198,7 +214,7 @@ impl MmioTransport {
         let debug_log_target = format!("{}[{device_name}]", module_path!());
         let state = VirtioTransportState::new(mem, device)
             .map_err(CreateMmioTransportError::CreateInterruptEventFd)?;
-        let interrupt = MmioInterrupt::new(intc, debug_log_target)?;
+        let interrupt = MmioInterrupt::with_event(intc, debug_log_target, event);
         let device_interrupt = interrupt.device_interrupt();
 
         Ok(MmioTransport {
@@ -1019,5 +1035,273 @@ pub(crate) mod tests {
         dummy_dev.set_avail_features(8);
         dummy_dev.ack_features_by_page(0, 8);
         assert_eq!(dummy_dev.acked_features(), 24);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", feature = "blk"))]
+    #[test]
+    fn shared_irq_raw_workers_keep_independent_ack_and_survive_device_drop() {
+        use std::fs;
+        use std::os::fd::{AsRawFd, BorrowedFd};
+        use std::path::{Path, PathBuf};
+        use std::sync::Barrier;
+        use std::time::{Duration, Instant};
+
+        use nix::poll::{PollFd, PollFlags, poll};
+        use utils::tempfile::TempFile;
+        use virtio_bindings::virtio_blk::{VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT};
+
+        use crate::legacy::{IrqChipDevice, KvmIoapic};
+        use crate::virtio::block::{Block, CacheType, DiskFormat, SyncMode};
+        use crate::virtio::queue::tests::VirtQueue;
+        use utils::eventfd::EFD_NONBLOCK;
+        use vm_memory::Bytes;
+
+        struct RunningRaw {
+            transport: MmioTransport,
+            block: Arc<Mutex<Block>>,
+            memory: GuestMemoryMmap,
+            kick: Arc<EventFd>,
+            used_index: GuestAddress,
+            available_index: GuestAddress,
+            available_ring: GuestAddress,
+            path: PathBuf,
+        }
+
+        impl RunningRaw {
+            fn new(path: &Path, shared: Arc<EventFd>) -> Self {
+                fs::write(path, [0xa5; 4096]).expect("populate real Raw backing");
+                let block = Arc::new(Mutex::new(
+                    Block::new(
+                        "shared-irq-raw".into(),
+                        None,
+                        CacheType::Writeback,
+                        path.to_owned(),
+                        DiskFormat::Raw,
+                        false,
+                        false,
+                        SyncMode::Relaxed,
+                        false,
+                        None,
+                    )
+                    .expect("open real Raw device"),
+                ));
+                let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)])
+                    .expect("real guest memory");
+                let queue = VirtQueue::new(GuestAddress(0), &memory, 8);
+                queue.dtable[0].set(0x1000, 16, 1, 1);
+                queue.dtable[1].set(0x1100, 512, 1, 2);
+                queue.dtable[2].set(0x1400, 1, 2, 0);
+                let configured = queue.create_queue();
+                let used_index = queue.used.idx.location;
+                let available_index = queue.avail.idx.location;
+                let available_ring = queue.avail.ring[0].location;
+                let irqchip = Arc::new(Mutex::new(IrqChipDevice::new(Box::new(KvmIoapic {}))));
+                let mut transport = MmioTransport::with_interrupt_event(
+                    memory.clone(),
+                    irqchip,
+                    block.clone(),
+                    shared,
+                )
+                .expect("real shared-notification MMIO transport");
+                transport.set_irq_line(15);
+                set_device_status(&mut transport, device_status::ACKNOWLEDGE);
+                set_device_status(
+                    &mut transport,
+                    device_status::ACKNOWLEDGE | device_status::DRIVER,
+                );
+                set_device_status(
+                    &mut transport,
+                    device_status::ACKNOWLEDGE | device_status::DRIVER | device_status::FEATURES_OK,
+                );
+                for (offset, value) in [
+                    (0x38, 8_u32),
+                    (0x80, configured.desc_table.0 as u32),
+                    (0x90, configured.avail_ring.0 as u32),
+                    (0xa0, configured.used_ring.0 as u32),
+                    (0x44, 1_u32),
+                ] {
+                    transport.write(0, offset, &value.to_le_bytes());
+                }
+                let kick = transport.queue_evts()[0].clone();
+                set_device_status(
+                    &mut transport,
+                    device_status::ACKNOWLEDGE
+                        | device_status::DRIVER
+                        | device_status::FEATURES_OK
+                        | device_status::DRIVER_OK,
+                );
+                assert!(block.lock().expect("block").is_activated());
+                Self {
+                    transport,
+                    block,
+                    memory,
+                    kick,
+                    used_index,
+                    available_index,
+                    available_ring,
+                    path: path.to_owned(),
+                }
+            }
+
+            fn prepare(&self, index: u16, request: u32, fill: u8) {
+                self.memory
+                    .write_obj(request, GuestAddress(0x1000))
+                    .expect("request type");
+                self.memory
+                    .write_obj(0_u32, GuestAddress(0x1004))
+                    .expect("reserved");
+                self.memory
+                    .write_obj(0_u64, GuestAddress(0x1008))
+                    .expect("sector");
+                let flags = if request == VIRTIO_BLK_T_IN {
+                    3_u16
+                } else {
+                    1_u16
+                };
+                self.memory
+                    .write_obj(flags, GuestAddress(28))
+                    .expect("data descriptor direction");
+                self.memory
+                    .write_slice(&[fill; 512], GuestAddress(0x1100))
+                    .expect("request payload");
+                self.memory
+                    .write_obj(0xff_u8, GuestAddress(0x1400))
+                    .expect("initial status");
+                self.memory
+                    .write_obj(
+                        0_u16,
+                        GuestAddress(self.available_ring.0 + u64::from((index - 1) % 8) * 2),
+                    )
+                    .expect("available head");
+                self.memory
+                    .write_obj(index, self.available_index)
+                    .expect("publish request");
+            }
+
+            fn wait(&self, index: u16) {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while self
+                    .memory
+                    .read_obj::<u16>(self.used_index)
+                    .expect("used index")
+                    != index
+                    || self.transport.interrupt.status() & 1 == 0
+                {
+                    assert!(
+                        Instant::now() < deadline,
+                        "real block request did not complete"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(
+                    self.memory
+                        .read_obj::<u8>(GuestAddress(0x1400))
+                        .expect("status"),
+                    0
+                );
+            }
+
+            fn status(&mut self) -> u32 {
+                let mut bytes = [0; 4];
+                self.transport.read(0, 0x60, &mut bytes);
+                u32::from_le_bytes(bytes)
+            }
+
+            fn acknowledge(&mut self) {
+                self.transport.write(0, 0x64, &1_u32.to_le_bytes());
+            }
+        }
+
+        impl Drop for RunningRaw {
+            fn drop(&mut self) {
+                self.block
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .reset();
+            }
+        }
+
+        fn notification(line: &EventFd) {
+            // SAFETY: line owns the descriptor throughout poll and read, and
+            // the borrowed descriptor does not escape this function.
+            let descriptor = unsafe { BorrowedFd::borrow_raw(line.as_raw_fd()) };
+            let mut ready = [PollFd::new(descriptor, PollFlags::POLLIN)];
+            assert_eq!(
+                poll(&mut ready, 5000_u16).expect("shared line readiness"),
+                1
+            );
+            assert!(line.read().expect("one shared notification source") > 0);
+        }
+
+        let backing = [
+            TempFile::new().expect("first backing"),
+            TempFile::new().expect("second backing"),
+        ];
+        let line_owner = Arc::new(EventFd::new(EFD_NONBLOCK).expect("manager-owned shared line"));
+        let mut devices = [
+            RunningRaw::new(backing[0].as_path(), line_owner.clone()),
+            RunningRaw::new(backing[1].as_path(), line_owner.clone()),
+        ];
+        for index in 1..=32_u16 {
+            for (device_index, device) in devices.iter().enumerate() {
+                device.prepare(index, VIRTIO_BLK_T_OUT, index as u8 + device_index as u8);
+            }
+            let first = devices[0].kick.clone();
+            let second = devices[1].kick.clone();
+            let barrier = Barrier::new(2);
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    barrier.wait();
+                    first.write(1).expect("first concurrent request");
+                });
+                scope.spawn(|| {
+                    barrier.wait();
+                    second.write(1).expect("second concurrent request");
+                });
+            });
+            for device in &devices {
+                device.wait(index);
+            }
+            notification(&line_owner);
+            assert_eq!(devices[0].status(), 1);
+            assert_eq!(devices[1].status(), 1);
+            devices[0].acknowledge();
+            assert_eq!(devices[0].status(), 0);
+            assert_eq!(
+                devices[1].status(),
+                1,
+                "ACK of first device must not clear second"
+            );
+            devices[1].acknowledge();
+            assert_eq!(devices[1].status(), 0);
+            for (device_index, device) in devices.iter().enumerate() {
+                let mut expected = [0xa5; 4096];
+                expected[..512].fill(index as u8 + device_index as u8);
+                assert_eq!(fs::read(&device.path).expect("actual Raw bytes"), expected);
+            }
+        }
+        let [first, mut survivor] = devices;
+        drop(first);
+        survivor.prepare(33, VIRTIO_BLK_T_IN, 0xcc);
+        survivor.kick.write(1).expect("surviving device request");
+        survivor.wait(33);
+        notification(&line_owner);
+        let mut read_back = [0; 512];
+        survivor
+            .memory
+            .read_slice(&mut read_back, GuestAddress(0x1100))
+            .expect("Raw read response");
+        assert_eq!(read_back, [33; 512]);
+        survivor.acknowledge();
+        assert_eq!(survivor.status(), 0);
+        drop(survivor);
+        for file in &backing {
+            assert_eq!(
+                fs::metadata(file.as_path())
+                    .expect("reopened backing")
+                    .len(),
+                4096
+            );
+        }
     }
 }

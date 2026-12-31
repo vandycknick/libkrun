@@ -61,7 +61,9 @@ use devices::legacy::{IoApic, IrqChipT};
 use devices::legacy::{IrqChip, IrqChipDevice};
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
 use devices::legacy::{KvmGicV2, KvmGicV3};
-use devices::virtio::{MmioTransport, VirtioDevice};
+#[cfg(not(target_os = "linux"))]
+use devices::virtio::MmioTransport;
+use devices::virtio::VirtioDevice;
 
 #[cfg(feature = "tee")]
 use kbs_types::Tee;
@@ -2794,18 +2796,20 @@ pub(crate) fn attach_mmio_device(
     intc: IrqChip,
     device: Arc<Mutex<dyn VirtioDevice>>,
 ) -> std::result::Result<(), device_manager::mmio::Error> {
-    let mmio_device = MmioTransport::new(vmm.guest_memory().clone(), intc, device)?;
-
-    let type_id = mmio_device.locked_device().device_type();
+    let memory = vmm.guest_memory().clone();
+    let type_id = device
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .device_type();
 
     #[cfg(target_os = "linux")]
     let (_mmio_base, _irq) =
         vmm.mmio_device_manager
-            .register_mmio_device(vmm.vm.fd(), mmio_device, type_id)?;
+            .register_mmio_device(vmm.vm.fd(), memory, intc, device, type_id)?;
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     let (_mmio_base, _irq) = vmm
         .mmio_device_manager
-        .register_mmio_device(mmio_device, type_id)?;
+        .register_mmio_device(MmioTransport::new(memory, intc, device)?, type_id)?;
 
     Ok(())
 }

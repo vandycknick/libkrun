@@ -35,6 +35,12 @@ Keep the direct KVM dependencies on the same `vmm-sys-util` range as
 crate boundaries. A consumer's lockfile can select 0.14 or 0.15. The optional
 vhost-user backend separately requires 0.15.
 
+On x86_64 KVM, MMIO and PCI draw from one pool of routed IRQs. When MMIO
+allocates the last available line, subsequent MMIO devices share its single
+KVM irqfd registration. Each transport retains its own interrupt status and
+acknowledgements. Resetting or dropping one device leaves the shared notifier
+available to the other devices. A line allocated to PCI stays exclusive.
+
 ### Prerequisites
 
 - [libkrunfw](https://github.com/libkrun/libkrunfw) at runtime when using the bundled kernel.
