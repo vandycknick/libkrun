@@ -2831,7 +2831,7 @@ pub(crate) fn attach_pci_device(
         .as_mut()
         .expect("PCI device manager must exist when attaching PCI devices");
     #[cfg(target_os = "linux")]
-    pci.register_virtio_device(vmm.vm.fd_shared(), guest_memory, device)?;
+    pci.register_virtio_device(vmm.vm.fd_owner(), guest_memory, device)?;
     #[cfg(target_os = "windows")]
     pci.register_virtio_device(_intc, guest_memory, device)?;
     Ok(())

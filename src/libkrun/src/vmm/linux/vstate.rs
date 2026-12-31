@@ -19,8 +19,19 @@ use std::io;
 #[cfg(all(feature = "tee", target_arch = "x86_64"))]
 use std::ops::Range;
 
-#[cfg(all(feature = "tee", target_arch = "x86_64"))]
-use std::os::unix::io::RawFd;
+use crate::vmm::execution::kvm::{KvmCpuState, KvmCpuTimePlan, KvmVmState};
+#[cfg(not(feature = "tee"))]
+use crate::vmm::linux::dirty::KvmMemory;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use crate::vmm::linux::execution;
+use arch::guest_memory::{
+    ConstructionAuthority, CpuHarvest, CpuTrackingEpoch, DirtyFailure, DirtyPageMap, MemoryCut,
+    MemoryDomain, NativeEffectsPermit,
+};
+use arch::guest_memory::{DirtyEffect, DirtyLocation, DirtyOperation};
+use std::ops::Deref;
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::OnceLock;
 
 #[cfg(target_arch = "x86_64")]
 use std::env;
@@ -33,13 +44,13 @@ use std::thread;
 #[cfg(target_arch = "x86_64")]
 use std::time::Duration;
 
-use super::super::{FC_EXIT_CODE_GENERIC_ERROR, FC_EXIT_CODE_OK};
+use crate::vmm::{FC_EXIT_CODE_GENERIC_ERROR, FC_EXIT_CODE_OK};
 
 #[cfg(feature = "amd-sev")]
-use super::tee::amdsnp::{AmdSnp, Error as SnpError};
+use crate::vmm::linux::tee::amdsnp::{AmdSnp, Error as SnpError};
 
 #[cfg(feature = "tdx")]
-use super::tee::inteltdx::{Error as TdxError, IntelTdx};
+use crate::vmm::linux::tee::inteltdx::{Error as TdxError, IntelTdx};
 
 #[cfg(feature = "amd-sev")]
 use kbs_types::Tee;
@@ -79,7 +90,7 @@ use vm_memory::{
 };
 
 #[cfg(feature = "amd-sev")]
-use super::tee::amdsnp::launch as snp;
+use crate::vmm::linux::tee::amdsnp::launch as snp;
 
 /// Signal number (SIGRTMIN) used to kick Vcpus.
 pub(crate) const VCPU_RTSIG_OFFSET: i32 = 0;
@@ -88,6 +99,13 @@ pub(crate) const VCPU_RTSIG_OFFSET: i32 = 0;
 #[allow(dead_code)]
 #[derive(Debug)]
 pub enum Error {
+    DirtyMemory(DirtyFailure),
+    GuestMemory(vm_memory::GuestMemoryError),
+    GuestMemoryNotInitialized,
+    #[cfg(target_arch = "aarch64")]
+    /// Failed to establish the shared physical/virtual guest counter epoch.
+    VmCounterOffset(String),
+
     #[cfg(target_arch = "x86_64")]
     /// A call to cpuid instruction failed.
     CpuId(cpuid::Error),
@@ -265,6 +283,12 @@ impl Display for Error {
         use self::Error::*;
 
         match self {
+            DirtyMemory(e) => write!(f, "KVM memory tracking: {e:?}"),
+            GuestMemory(e) => write!(f, "KVM guest memory: {e}"),
+            GuestMemoryNotInitialized => write!(f, "KVM guest memory is not fully initialized"),
+            #[cfg(target_arch = "aarch64")]
+            VmCounterOffset(e) => write!(f, "Cannot establish the ARM common counter epoch: {e}"),
+
             #[cfg(target_arch = "x86_64")]
             CpuId(e) => write!(f, "Cpuid error: {e:?}"),
             CreateGuestMemfd(e) => write!(f, "Unable to create KVM guest_memfd: {e:?}"),
@@ -479,16 +503,120 @@ impl KvmContext {
     }
 }
 
+#[cfg(feature = "native-device-probe")]
+#[derive(Default)]
+pub(crate) struct CpuDirtyRecoveryObservation {
+    pub(crate) registered_slots: Vec<u32>,
+    pub(crate) successful_slots: Vec<u32>,
+    pub(crate) epoch: Option<u64>,
+    pub(crate) harvest_failure: Option<DirtyFailure>,
+    pub(crate) failure: Option<DirtyFailure>,
+}
+
+pub struct VmFdOwner {
+    // The last native VM descriptor must close before registered backing can disappear.
+    fd: VmFd,
+    backing: OnceLock<Arc<GuestMemoryMmap>>,
+    domain: OnceLock<Arc<MemoryDomain>>,
+}
+
+impl VmFdOwner {
+    fn new(fd: VmFd) -> Self {
+        Self {
+            fd,
+            backing: OnceLock::new(),
+            domain: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn retain_backing(
+        &self,
+        backing: &Arc<GuestMemoryMmap>,
+    ) -> std::result::Result<(), DirtyFailure> {
+        if let Some(retained) = self.backing.get() {
+            if Arc::ptr_eq(retained, backing) {
+                return Ok(());
+            }
+            return Err(DirtyFailure {
+                operation: DirtyOperation::Bind,
+                location: DirtyLocation::Vm,
+                native_code: 0,
+                effect: DirtyEffect::PreEffectRefusal,
+            });
+        }
+        self.backing
+            .set(Arc::clone(backing))
+            .map_err(|_| DirtyFailure {
+                operation: DirtyOperation::Bind,
+                location: DirtyLocation::Vm,
+                native_code: 0,
+                effect: DirtyEffect::PreEffectRefusal,
+            })
+    }
+
+    pub(crate) fn bind_domain(
+        &self,
+        domain: Arc<MemoryDomain>,
+    ) -> std::result::Result<(), DirtyFailure> {
+        let refusal = DirtyFailure {
+            operation: DirtyOperation::Bind,
+            location: DirtyLocation::Vm,
+            native_code: 0,
+            effect: DirtyEffect::PreEffectRefusal,
+        };
+        let backing = self.backing.get().ok_or(refusal)?;
+        if !domain.matches_mapping(backing) {
+            return Err(refusal);
+        }
+        if let Some(retained) = self.domain.get() {
+            return if Arc::ptr_eq(retained, &domain) {
+                Ok(())
+            } else {
+                Err(refusal)
+            };
+        }
+        self.domain.set(domain).map_err(|_| refusal)
+    }
+}
+
+impl Deref for VmFdOwner {
+    type Target = VmFd;
+
+    fn deref(&self) -> &Self::Target {
+        &self.fd
+    }
+}
+
+impl AsRawFd for VmFdOwner {
+    fn as_raw_fd(&self) -> RawFd {
+        self.fd.as_raw_fd()
+    }
+}
+
 /// A wrapper around creating and using a VM.
 pub struct Vm {
-    fd: Arc<VmFd>,
+    fd: Arc<VmFdOwner>,
     next_mem_slot: u32,
+    #[cfg(not(feature = "tee"))]
+    memory: KvmMemory,
 
     // X86 specific fields.
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     supported_cpuid: CpuId,
     #[cfg(target_arch = "x86_64")]
     supported_msrs: MsrList,
+    #[cfg(target_arch = "x86_64")]
+    retained_pit: Option<kvm_bindings::kvm_pit_state2>,
+    #[cfg(target_arch = "x86_64")]
+    execution_clock_observation: std::sync::Mutex<Option<execution::KvmClockObservation>>,
+    #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+    execution_controller_writes: [std::sync::atomic::AtomicU64; 5],
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    retained_execution: Option<KvmVmState>,
+    #[cfg(target_arch = "aarch64")]
+    execution_controller: Option<devices::legacy::IrqChip>,
+    #[cfg(target_arch = "aarch64")]
+    arm_counter_model: crate::vmm::execution::kvm::ArmCounterModel,
 
     #[cfg(feature = "amd-sev")]
     tee: Option<AmdSnp>,
@@ -506,6 +634,10 @@ impl Vm {
     pub fn new(kvm: &Kvm) -> Result<Self> {
         //create fd for interacting with kvm-vm specific functions
         let vm_fd = kvm.create_vm().map_err(Error::VmFd)?;
+        // Establish both counter views before any vCPU can execute, including cold sources.
+        #[cfg(target_arch = "aarch64")]
+        let arm_counter_model =
+            execution::initialize_counter_model(&vm_fd).map_err(Error::VmCounterOffset)?;
 
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         let supported_cpuid = kvm
@@ -516,12 +648,25 @@ impl Vm {
             arch::x86_64::msr::supported_guest_msrs(kvm).map_err(Error::GuestMSRs)?;
 
         Ok(Vm {
-            fd: Arc::new(vm_fd),
+            fd: Arc::new(VmFdOwner::new(vm_fd)),
             next_mem_slot: 0,
+            memory: KvmMemory::new(),
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             supported_cpuid,
             #[cfg(target_arch = "x86_64")]
             supported_msrs,
+            #[cfg(target_arch = "x86_64")]
+            retained_pit: None,
+            #[cfg(target_arch = "x86_64")]
+            execution_clock_observation: std::sync::Mutex::new(None),
+            #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+            execution_controller_writes: [const { std::sync::atomic::AtomicU64::new(0) }; 5],
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+            retained_execution: None,
+            #[cfg(target_arch = "aarch64")]
+            execution_controller: None,
+            #[cfg(target_arch = "aarch64")]
+            arm_counter_model,
         })
     }
 
@@ -554,10 +699,15 @@ impl Vm {
         };
 
         Ok(Vm {
-            fd: Arc::new(vm_fd),
+            fd: Arc::new(VmFdOwner::new(vm_fd)),
             next_mem_slot: 0,
             supported_cpuid,
             supported_msrs,
+            retained_pit: None,
+            execution_clock_observation: std::sync::Mutex::new(None),
+            #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+            execution_controller_writes: [const { std::sync::atomic::AtomicU64::new(0) }; 5],
+            retained_execution: None,
             tee,
             guest_memfds: Vec::new(),
         })
@@ -598,10 +748,15 @@ impl Vm {
         vm_fd.enable_cap(&cap).map_err(Error::VmApicBusClockRate)?;
 
         Ok(Vm {
-            fd: Arc::new(vm_fd),
+            fd: Arc::new(VmFdOwner::new(vm_fd)),
             next_mem_slot: 0,
             supported_cpuid,
             supported_msrs,
+            retained_pit: None,
+            execution_clock_observation: std::sync::Mutex::new(None),
+            #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+            execution_controller_writes: [const { std::sync::atomic::AtomicU64::new(0) }; 5],
+            retained_execution: None,
             tdx: Some(IntelTdx::new()),
             guest_memfds: Vec::new(),
         })
@@ -628,6 +783,33 @@ impl Vm {
         if guest_mem.num_regions() > kvm_max_memslots {
             return Err(Error::NotEnoughMemorySlots);
         }
+        #[cfg(not(feature = "tee"))]
+        self.memory
+            .prepare_registration(guest_mem)
+            .map_err(Error::DirtyMemory)?;
+        #[cfg(not(feature = "tee"))]
+        self.fd
+            .retain_backing(
+                self.memory
+                    .backing()
+                    .ok_or(Error::GuestMemoryNotInitialized)?,
+            )
+            .map_err(Error::DirtyMemory)?;
+        #[cfg(feature = "tee")]
+        {
+            if self.fd.backing.get().is_some() {
+                return Err(Error::DirtyMemory(DirtyFailure {
+                    operation: DirtyOperation::Bind,
+                    location: DirtyLocation::Vm,
+                    native_code: 0,
+                    effect: DirtyEffect::PreEffectRefusal,
+                }));
+            }
+            let backing = Arc::new(guest_mem.clone());
+            self.fd
+                .retain_backing(&backing)
+                .map_err(Error::DirtyMemory)?;
+        }
 
         for region in guest_mem.iter() {
             self.memory_region_set(guest_mem, region)?;
@@ -639,6 +821,54 @@ impl Vm {
             .map_err(Error::VmSetup)?;
 
         Ok(())
+    }
+
+    pub(crate) fn memory_init_tracked(
+        &mut self,
+        domain: Arc<MemoryDomain>,
+        authority: &ConstructionAuthority,
+        kvm_max_memslots: usize,
+    ) -> std::result::Result<CpuTrackingEpoch, DirtyFailure> {
+        #[cfg(not(feature = "tee"))]
+        {
+            let count = domain.layout().regions().len();
+            let next = u32::try_from(count).map_err(|_| DirtyFailure {
+                operation: DirtyOperation::Arm,
+                location: DirtyLocation::Vm,
+                native_code: 0,
+                effect: DirtyEffect::PreEffectRefusal,
+            })?;
+            if self.next_mem_slot != 0 || count > kvm_max_memslots {
+                return Err(DirtyFailure {
+                    operation: DirtyOperation::Arm,
+                    location: DirtyLocation::Vm,
+                    native_code: 0,
+                    effect: DirtyEffect::PreEffectRefusal,
+                });
+            }
+            let epoch = self
+                .memory
+                .initialize_tracked(&self.fd, Arc::clone(&domain), authority)?;
+            self.next_mem_slot = next;
+            #[cfg(target_arch = "x86_64")]
+            self.fd
+                .set_tss_address(arch::x86_64::layout::KVM_TSS_ADDRESS as usize)
+                .map_err(|error| {
+                    domain.invalidate_coverage();
+                    DirtyFailure {
+                        operation: DirtyOperation::Arm,
+                        location: DirtyLocation::Vm,
+                        native_code: i64::from(error.errno()),
+                        effect: DirtyEffect::CoverageLost,
+                    }
+                })?;
+            Ok(epoch)
+        }
+        #[cfg(feature = "tee")]
+        {
+            let _ = (domain, authority, kvm_max_memslots);
+            Err(unsupported_dirty(DirtyOperation::Arm))
+        }
     }
 
     #[cfg(all(feature = "tee", target_arch = "x86_64"))]
@@ -676,12 +906,9 @@ impl Vm {
             flags: 0,
         };
 
-        // Safe because we mapped the memory region and ensured regions do not overlap.
-        unsafe {
-            self.fd
-                .set_user_memory_region(memory_region)
-                .map_err(Error::SetUserMemoryRegion)?;
-        };
+        self.memory
+            .register(&self.fd, memory_region)
+            .map_err(Error::SetUserMemoryRegion)?;
 
         Ok(())
     }
@@ -762,14 +989,127 @@ impl Vm {
         guest_mem: &GuestMemoryMmap,
         region: &GuestRegionMmap,
     ) -> Result<()> {
-        let host_addr = guest_mem.get_host_address(region.start_addr()).unwrap() as u64;
+        let host_addr = guest_mem
+            .get_host_address(region.start_addr())
+            .map_err(Error::GuestMemory)? as u64;
         let start = region.start_addr().raw_value();
 
+        let next_mem_slot = self
+            .next_mem_slot
+            .checked_add(1)
+            .ok_or(Error::NotEnoughMemorySlots)?;
         self.create_guest_physical_memory_slot(host_addr, start, region)?;
 
-        self.next_mem_slot += 1;
+        self.next_mem_slot = next_mem_slot;
 
         Ok(())
+    }
+
+    pub(crate) fn bind_memory_domain(
+        &mut self,
+        domain: Arc<MemoryDomain>,
+    ) -> std::result::Result<(), DirtyFailure> {
+        #[cfg(not(feature = "tee"))]
+        {
+            self.memory.bind(Arc::clone(&domain))?;
+            self.fd.bind_domain(domain)
+        }
+        #[cfg(feature = "tee")]
+        {
+            let _ = domain;
+            Err(unsupported_dirty(DirtyOperation::Bind))
+        }
+    }
+
+    pub(crate) fn arm_initial(
+        &mut self,
+        authority: &ConstructionAuthority,
+    ) -> std::result::Result<CpuTrackingEpoch, DirtyFailure> {
+        #[cfg(not(feature = "tee"))]
+        {
+            self.memory.arm(&self.fd, authority)
+        }
+        #[cfg(feature = "tee")]
+        {
+            let _ = authority;
+            Err(unsupported_dirty(DirtyOperation::Arm))
+        }
+    }
+
+    pub(crate) fn collect_cpu_dirty(
+        &mut self,
+        cut: &MemoryCut,
+        retained: &mut DirtyPageMap,
+    ) -> std::result::Result<CpuHarvest, DirtyFailure> {
+        #[cfg(not(feature = "tee"))]
+        {
+            self.memory.collect(&self.fd, cut, retained)
+        }
+        #[cfg(feature = "tee")]
+        {
+            let _ = (cut, retained);
+            Err(unsupported_dirty(DirtyOperation::Collect))
+        }
+    }
+
+    pub(crate) fn rearm_cpu_dirty(
+        &mut self,
+        cut: &MemoryCut,
+        harvested: CpuHarvest,
+    ) -> std::result::Result<CpuTrackingEpoch, DirtyFailure> {
+        #[cfg(not(feature = "tee"))]
+        {
+            self.memory.rearm(cut, harvested)
+        }
+        #[cfg(feature = "tee")]
+        {
+            let _ = (cut, harvested);
+            Err(unsupported_dirty(DirtyOperation::Rearm))
+        }
+    }
+
+    pub(crate) fn reestablish_cpu_dirty(
+        &mut self,
+        cut: &MemoryCut,
+        retained: &mut DirtyPageMap,
+    ) -> std::result::Result<CpuTrackingEpoch, DirtyFailure> {
+        #[cfg(not(feature = "tee"))]
+        {
+            self.memory.reestablish(&self.fd, cut, retained)
+        }
+        #[cfg(feature = "tee")]
+        {
+            let _ = (cut, retained);
+            Err(unsupported_dirty(DirtyOperation::Reestablish))
+        }
+    }
+
+    #[cfg(feature = "native-device-probe")]
+    pub(crate) fn arm_cpu_dirty_get_fault(
+        &mut self,
+        permit: &NativeEffectsPermit,
+    ) -> std::result::Result<u32, DirtyFailure> {
+        #[cfg(not(feature = "tee"))]
+        {
+            self.memory.arm_cpu_dirty_get_fault(permit)
+        }
+        #[cfg(feature = "tee")]
+        {
+            let _ = permit;
+            Err(unsupported_dirty(DirtyOperation::Collect))
+        }
+    }
+
+    #[cfg(feature = "native-device-probe")]
+    pub(crate) fn cpu_dirty_recovery_observation(&self) -> Option<&CpuDirtyRecoveryObservation> {
+        #[cfg(not(feature = "tee"))]
+        {
+            Some(self.memory.cpu_dirty_recovery_observation())
+        }
+        #[cfg(feature = "tee")]
+        {
+            None
+        }
     }
 
     #[cfg(feature = "tdx")]
@@ -850,14 +1190,188 @@ impl Vm {
 
     /// Gets a reference to the kvm file descriptor owned by this VM.
     pub fn fd(&self) -> &VmFd {
-        self.fd.as_ref()
+        &self.fd
+    }
+
+    pub fn fd_owner(&self) -> Arc<VmFdOwner> {
+        Arc::clone(&self.fd)
+    }
+
+    fn validate_native_effects(
+        &self,
+        permit: &NativeEffectsPermit,
+    ) -> std::result::Result<(), String> {
+        #[cfg(not(feature = "tee"))]
+        {
+            self.memory.validate_native(permit)
+        }
+        #[cfg(feature = "tee")]
+        {
+            let _ = permit;
+            Err("kvm/native/tee-excluded".into())
+        }
     }
 
     #[cfg(target_arch = "x86_64")]
-    pub fn fd_shared(&self) -> Arc<VmFd> {
-        self.fd.clone()
+    pub(crate) fn capture_execution(
+        &mut self,
+        profile: &execution::KvmCaptureProfile,
+        permit: &NativeEffectsPermit,
+    ) -> std::result::Result<KvmVmState, String> {
+        self.validate_native_effects(permit)?;
+        if let Some(state) = &self.retained_execution {
+            return Ok(state.clone());
+        }
+        let state = execution::native_result(
+            permit,
+            execution::capture_vm(
+                &self.fd,
+                profile,
+                &mut self.retained_pit,
+                #[cfg(feature = "native-device-probe")]
+                &self.execution_controller_writes,
+                permit,
+            ),
+        )?;
+        self.retained_execution = Some(state.clone());
+        Ok(state)
     }
 
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn install_execution(
+        &self,
+        state: &KvmVmState,
+        permit: &NativeEffectsPermit,
+    ) -> std::result::Result<(), String> {
+        self.validate_native_effects(permit)?;
+        execution::native_result(
+            permit,
+            execution::install_vm(
+                &self.fd,
+                state,
+                #[cfg(feature = "native-device-probe")]
+                &self.execution_controller_writes,
+                permit,
+            ),
+        )
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn prepare_execution_time(
+        &self,
+        state: &KvmVmState,
+        cpus: &[KvmCpuState],
+        permit: &NativeEffectsPermit,
+    ) -> std::result::Result<Vec<KvmCpuTimePlan>, String> {
+        self.validate_native_effects(permit)?;
+        let mut observation = self
+            .execution_clock_observation
+            .lock()
+            .map_err(|_| "kvm/clock/observation-lock")?;
+        *observation = None;
+        execution::native_result(
+            permit,
+            execution::prepare_vm_time(
+                &self.fd,
+                state,
+                cpus,
+                &mut observation,
+                #[cfg(feature = "native-device-probe")]
+                &self.execution_controller_writes,
+                permit,
+            ),
+        )
+    }
+
+    #[cfg(all(feature = "native-execution-probe", target_arch = "x86_64"))]
+    pub(crate) fn execution_time_observation(
+        &self,
+    ) -> std::result::Result<Option<execution::KvmClockObservation>, String> {
+        Ok(*self
+            .execution_clock_observation
+            .lock()
+            .map_err(|_| "kvm/clock/observation-lock")?)
+    }
+
+    #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+    pub(crate) fn execution_controller_writes(&self) -> [u64; 5] {
+        std::array::from_fn(|index| {
+            self.execution_controller_writes[index].load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+
+    /// Whether x86 VM capture may already have fenced PIT or retained its controller cut.
+    ///
+    /// Only a failed VM capture before CPU command dispatch can use `false` to
+    /// distinguish a read-only predicate refusal. This does not account for CPU
+    /// owners, providers, or destination installs and is not a global no-effects proof.
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) fn execution_fence_started(&self) -> bool {
+        self.retained_pit.is_some() || self.retained_execution.is_some()
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    pub(crate) fn finish_execution_release(&mut self) {
+        self.retained_execution = None;
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.retained_pit = None;
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn set_execution_controller(&mut self, controller: devices::legacy::IrqChip) {
+        self.execution_controller = Some(controller);
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn capture_execution(
+        &mut self,
+        profile: &execution::KvmCaptureProfile,
+        permit: &NativeEffectsPermit,
+    ) -> std::result::Result<KvmVmState, String> {
+        self.validate_native_effects(permit)?;
+        if let Some(state) = &self.retained_execution {
+            return Ok(state.clone());
+        }
+        self.set_execution_controller(Arc::clone(&profile.controller));
+        let state = execution::native_result(
+            permit,
+            execution::capture_arm_vm(profile, self.arm_counter_model, permit),
+        )?;
+        self.retained_execution = Some(state.clone());
+        Ok(state)
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn install_execution(
+        &self,
+        state: &KvmVmState,
+        permit: &NativeEffectsPermit,
+    ) -> std::result::Result<(), String> {
+        self.validate_native_effects(permit)?;
+        state.validate()?;
+        execution::native_result(
+            permit,
+            self.execution_controller
+                .as_ref()
+                .ok_or("kvm/gic/controller-not-retained")?
+                .lock()
+                .map_err(|_| "kvm/gic/controller-lock")?
+                .install_kvm_state(&execution::arm_gic_state(state)?),
+        )
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn prepare_execution_time(
+        &self,
+        state: &KvmVmState,
+        cpus: &[KvmCpuState],
+        permit: &NativeEffectsPermit,
+    ) -> std::result::Result<Vec<KvmCpuTimePlan>, String> {
+        self.install_execution(state, permit)?;
+        execution::native_result(permit, execution::prepare_arm_time(&self.fd, state, cpus))
+    }
     #[allow(unused)]
     #[cfg(target_arch = "x86_64")]
     /// Saves and returns the Kvm Vm state.
@@ -931,6 +1445,16 @@ pub struct VmState {
     pic_master: kvm_irqchip,
     pic_slave: kvm_irqchip,
     ioapic: kvm_irqchip,
+}
+
+#[cfg(feature = "tee")]
+fn unsupported_dirty(operation: DirtyOperation) -> DirtyFailure {
+    DirtyFailure {
+        operation,
+        location: DirtyLocation::Vm,
+        native_code: 0,
+        effect: DirtyEffect::PreEffectRefusal,
+    }
 }
 
 /// Encapsulates configuration parameters for the guest vCPUS.
