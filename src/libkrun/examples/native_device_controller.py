@@ -1030,14 +1030,27 @@ def main():
                         help="standalone commit-7 cumulative CPU/host dirty coverage proof")
     parser.add_argument("--memory-incremental", action="store_true",
                         help="accepted-generation native RAM image and private restore proof")
+    parser.add_argument("--memory-sharing", type=int, choices=(1, 2, 4),
+                        help="one fresh KVM sharing/lifetime cohort, N=1 before N=2/4")
+    parser.add_argument("--sharing-unit",
+                        help="this invocation's isolated silo-phase10-sharing-*.service user unit")
+    parser.add_argument("--sharing-control", type=Path,
+                        help="successful N=1 memory-sharing-report.json, required for N=2/4")
     parser.add_argument("--witness-dir", type=Path)
     parser.add_argument("--device-pressure", type=Path)
     args = parser.parse_args()
     if args.execution_completeness != args.busy_devices:
         parser.error("closed production extension requires both --execution-completeness and --busy-devices")
-    memory_modes = (int(args.memory_dirty) + int(args.memory_incremental))
+    memory_modes = (int(args.memory_dirty) + int(args.memory_incremental)
+                    + int(args.memory_sharing is not None))
     if memory_modes > 1 or (memory_modes and args.execution_completeness):
         parser.error("memory proof modes are mutually exclusive with each other and execution-completeness")
+    if (args.memory_sharing is not None) and not args.sharing_unit:
+        parser.error("--memory-sharing requires --sharing-unit for this isolated user unit")
+    if args.memory_sharing is None and args.sharing_unit is not None:
+        parser.error("--sharing-unit requires --memory-sharing")
+    if args.memory_sharing is None and args.sharing_control is not None:
+        parser.error("--sharing-control requires --memory-sharing")
     if args.netd is None:
         parser.error("supply actual netd with NETD_BIN or --netd")
     args.guest_init = args.guest_init or args.register_fixture.parent / "native-device-linux"
@@ -1104,7 +1117,11 @@ def main():
     report = {"schema": 1, "scope": "whole-machine-production", "native_pause": False, "pid": os.getpid(),
               "qualification_granted": False, "qualification_eligible": False}
     try:
-        if args.memory_incremental:
+        if args.memory_sharing is not None:
+            from native_memory_sharing import run
+            report["scope"] = "commit8-native-kvm-sharing-lifetime"
+            report["memory"] = run(args, echo)
+        elif args.memory_incremental:
             from native_memory_controller import run_incremental
             report["scope"] = "commit8-accepted-generations-memory-images"
             report["memory"] = run_incremental(args, echo)
