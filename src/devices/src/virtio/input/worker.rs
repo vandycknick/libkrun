@@ -214,7 +214,10 @@ impl InputWorker {
             }
 
             if bytes_written == 0 {
-                self.event_q.queue.undo_pop();
+                if let Err(error) = self.event_q.queue.undo_pop(desc_chain.index) {
+                    error!("failed to return unused descriptor: {error}");
+                    break;
+                }
                 break;
             }
 

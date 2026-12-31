@@ -414,7 +414,10 @@ impl NetTxWorker {
 
             let framed_len = 4 + payload_len;
             if write_offset + framed_len > tx_buffer.len() {
-                tx_queue.undo_pop();
+                if let Err(error) = tx_queue.undo_pop(head_index) {
+                    error!("failed to return unused descriptor: {error}");
+                    break;
+                }
                 break;
             }
             let frame_start = write_offset;

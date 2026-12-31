@@ -5,15 +5,33 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
 
+#[cfg(feature = "native-device-probe")]
+use std::collections::VecDeque;
+#[cfg(feature = "native-device-probe")]
+use std::sync::atomic::AtomicU64;
+
 use std::fmt::{Display, Formatter};
 use std::io;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::task::Poll;
+use std::time::Instant;
 
-use super::device::{InterruptHandler, InterruptType, VirtioTransportState};
-use super::*;
+use crate::virtio::block::{DiskGenerationSettlement, DiskGenerationToken, DiskTrackingReceipt};
+use crate::virtio::lifecycle::{
+    LifecycleError, LifecycleJournal, LifecycleSnapshot, ProviderFault, ProviderStage,
+    QueueBinding, QueueEscrow, ResumeAcceptance,
+};
+use polly::event_manager::{BarrierKey, BarrierRequest};
+
+#[cfg(all(test, not(feature = "tee")))]
+use utils::eventfd::EFD_NONBLOCK;
+use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
+
 use crate::bus::{BusDevice, BusWriteAction};
 use crate::legacy::IrqChip;
-use crate::virtio::RuntimeGuestMemory;
+use crate::virtio::device::{InterruptHandler, InterruptType, VirtioTransportState};
+use crate::virtio::*;
 use utils::{byte_order, eventfd::EventFd};
 use vm_memory::GuestAddress;
 
@@ -41,6 +59,59 @@ impl Display for CreateMmioTransportError {
     }
 }
 
+/// Internal exact transport record, not a persistent or compatibility codec.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MmioTransportState {
+    pub device_type: u32,
+    pub device_name: String,
+    pub attachment_address: u64,
+    pub irq_line: Option<u32>,
+    pub avail_features: u64,
+    pub acked_features: u64,
+    pub features_select: u32,
+    pub acked_features_select: u32,
+    pub queue_select: u32,
+    pub device_status: u32,
+    pub config_generation: u32,
+    pub shm_region_select: u32,
+    pub interrupt_status: u32,
+    pub activated: bool,
+    pub queues: Vec<QueueState>,
+}
+
+impl MmioTransportState {
+    #[cfg(feature = "tee")]
+    pub fn validate_payload_binding(&self, _payload: &[u8]) -> Result<(), ProviderFault> {
+        Err(ProviderFault::Unsupported)
+    }
+
+    #[cfg(not(feature = "tee"))]
+    pub fn validate_payload_binding(&self, payload: &[u8]) -> Result<(), ProviderFault> {
+        let mut reader = utils::state::Reader::new(payload);
+        let valid = (|| {
+            let (magic, schema) = match self.device_type {
+                #[cfg(not(feature = "tee"))]
+                TYPE_RNG => (
+                    crate::virtio::rng::device::RNG_STATE_MAGIC,
+                    crate::virtio::rng::device::RNG_STATE_SCHEMA,
+                ),
+                _ => return Err(utils::state::Error::Invalid("device state kind")),
+            };
+            reader.header(magic, schema)?;
+            Ok::<_, utils::state::Error>(
+                reader.u16()? == 1
+                    && reader.u32()? == self.device_type
+                    && reader.u64()? == self.avail_features
+                    && reader.u64()? == self.acked_features,
+            )
+        })()
+        .map_err(ProviderFault::from)?;
+        if !valid || self.acked_features & !self.avail_features != 0 {
+            return Err(ProviderFault::DeviceState);
+        }
+        Ok(())
+    }
+}
 /// Implements the
 /// [MMIO](http://docs.oasis-open.org/virtio/virtio/v1.0/cs04/virtio-v1.0-cs04.html#x1-1090002)
 /// transport for virtio devices.
@@ -60,6 +131,79 @@ pub struct MmioTransport {
     shm_region_select: u32,
     interrupt: MmioInterrupt,
     device_interrupt: InterruptTransport,
+    attachment_address: Option<u64>,
+    lifecycle: LifecycleJournal,
+    escrow: QueueEscrow,
+    quiesced_active: bool,
+    stop_drain: Option<StopDrain>,
+    #[cfg(feature = "native-device-probe")]
+    irq_ack_hold: bool,
+    #[cfg(feature = "native-device-probe")]
+    held_irq_acks: VecDeque<u32>,
+}
+#[derive(Clone, Copy)]
+struct StopDrain {
+    provider_key: BarrierKey,
+    complete: bool,
+    reconcile_failure: bool,
+    completion_fault: Option<ProviderFault>,
+}
+
+#[cfg(feature = "native-device-probe")]
+const MAX_HELD_IRQ_ACKS: usize = 4096;
+
+#[cfg(feature = "native-device-probe")]
+#[derive(Default)]
+struct IrqProbeCounters {
+    signal_attempts: AtomicU64,
+    signal_successes: AtomicU64,
+    ack_writes: AtomicU64,
+    ack_applied: AtomicU64,
+    overflow: AtomicBool,
+    // A delayed ACK may clear only causes not signalled again since a guest ACK.
+    held_ack_mask: Mutex<u32>,
+}
+
+#[cfg(feature = "native-device-probe")]
+impl IrqProbeCounters {
+    fn lock_held_ack_mask(&self) -> MutexGuard<'_, u32> {
+        match self.held_ack_mask.lock() {
+            Ok(held) => held,
+            Err(error) => {
+                self.overflow.store(true, Ordering::SeqCst);
+                let mut held = error.into_inner();
+                // Cleanup may complete original writes, but poisoned ownership
+                // must never authorize clearing a cause.
+                *held = 0;
+                held
+            }
+        }
+    }
+
+    fn increment(&self, counter: &AtomicU64) {
+        if counter
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
+                value.checked_add(1)
+            })
+            .is_err()
+        {
+            self.overflow.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(feature = "native-device-probe")]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MmioIrqProbeSnapshot {
+    pub status: u32,
+    pub signal_attempts: u64,
+    /// Accepted native signal calls, not a native IRQ delivery counter.
+    pub signal_successes: u64,
+    pub ack_writes: u64,
+    pub ack_applied: u64,
+    pub held_acks: usize,
+    pub ack_hold: bool,
+    pub overflow: bool,
 }
 
 struct MmioInterruptInner {
@@ -71,13 +215,17 @@ struct MmioInterruptInner {
     // the line because it last observed `status == 0`), leaving the line low
     // while `status` is non-zero.
     status: Mutex<usize>,
+    config_generation: AtomicU32,
+    notification_failed: AtomicBool,
+    #[cfg(feature = "native-device-probe")]
+    probe: IrqProbeCounters,
     event: Arc<EventFd>,
     intc: IrqChip,
     irq_line: Mutex<Option<u32>>,
 }
 
 #[derive(Clone)]
-struct MmioInterrupt(Arc<MmioInterruptInner>);
+pub struct MmioInterrupt(Arc<MmioInterruptInner>);
 
 impl MmioInterrupt {
     fn new(intc: IrqChip, log_target: String) -> Result<Self, CreateMmioTransportError> {
@@ -89,6 +237,10 @@ impl MmioInterrupt {
         Self(Arc::new(MmioInterruptInner {
             log_target,
             status: Mutex::new(0),
+            config_generation: AtomicU32::new(0),
+            notification_failed: AtomicBool::new(false),
+            #[cfg(feature = "native-device-probe")]
+            probe: IrqProbeCounters::default(),
             event,
             intc,
             irq_line: Mutex::new(None),
@@ -99,8 +251,16 @@ impl MmioInterrupt {
         InterruptTransport::from_handler(Arc::new(self.clone()))
     }
 
-    fn status(&self) -> usize {
-        *self.0.status.lock().unwrap()
+    pub fn config_generation(&self) -> u32 {
+        self.0.config_generation.load(Ordering::SeqCst)
+    }
+
+    pub fn same_binding(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn status(&self) -> usize {
+        *self.0.status.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn event(&self) -> &EventFd {
@@ -112,30 +272,55 @@ impl MmioInterrupt {
     }
 
     fn irq_line(&self) -> Option<u32> {
-        *self.0.irq_line.lock().unwrap()
+        *self.0.irq_line.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn set_irq_line(&mut self, irq_line: u32) {
         debug!(target: &self.0.log_target, "set_irq_line: {irq_line}");
-        *self.0.irq_line.lock().unwrap() = Some(irq_line);
+        *self.0.irq_line.lock().unwrap_or_else(|e| e.into_inner()) = Some(irq_line);
     }
 
-    /// Sets `status` bits and raises the IRQ line as a single critical
-    /// section, so that a concurrent `on_ack()` can never observe a `status`
-    /// that doesn't match the actual line level (see `MmioInterruptInner::status`).
+    fn publish_cause(&self, cause: u32) -> MutexGuard<'_, usize> {
+        #[cfg(feature = "native-device-probe")]
+        let mut held = self.0.probe.lock_held_ack_mask();
+        let mut status = self.0.status.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(feature = "native-device-probe")]
+        {
+            *held &= !cause;
+        }
+        *status |= cause as usize;
+        status
+    }
+
+    fn signal<E>(&self, cause: u32, notify: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
+        #[cfg(feature = "native-device-probe")]
+        self.0.probe.increment(&self.0.probe.signal_attempts);
+        let _status = self.publish_cause(cause);
+        let result = notify();
+        if result.is_err() {
+            self.0.notification_failed.store(true, Ordering::SeqCst);
+        }
+        #[cfg(feature = "native-device-probe")]
+        if result.is_ok() {
+            self.0.probe.increment(&self.0.probe.signal_successes);
+        }
+        result
+    }
+
     fn try_signal_status(&self, status: u32) -> Result<(), crate::Error> {
-        let mut guard = self.0.status.lock().unwrap();
-        *guard |= status as usize;
-        self.intc()
-            .lock()
-            .unwrap()
-            .set_irq(self.irq_line(), Some(&self.0.event))?;
-        drop(guard);
-        Ok(())
+        self.signal(status, || {
+            self.intc()
+                .lock()
+                .map_err(|_| {
+                    crate::Error::IoError(io::Error::other("poisoned interrupt controller"))
+                })?
+                .set_irq(self.irq_line(), Some(self.event()))
+        })
     }
 
     fn reset_status(&self) {
-        *self.0.status.lock().unwrap() = 0;
+        *self.0.status.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        self.0.notification_failed.store(false, Ordering::SeqCst);
     }
 
     /// Must be called whenever the guest writes to VIRTIO_MMIO_INTERRUPT_ACK,
@@ -153,10 +338,15 @@ impl MmioInterrupt {
     /// `KvmAia`), mirroring how QEMU's `virtio_mmio_update_irq()` recomputes
     /// and re-asserts the IRQ line's level on every ack.
     fn on_ack(&self, acked: u32) -> Result<(), crate::Error> {
-        let mut guard = self.0.status.lock().unwrap();
+        let mut guard = self.0.status.lock().unwrap_or_else(|e| e.into_inner());
         *guard &= !(acked as usize);
         if *guard == 0 {
-            self.intc().lock().unwrap().clear_irq(self.irq_line())?;
+            self.intc()
+                .lock()
+                .map_err(|_| {
+                    crate::Error::IoError(io::Error::other("poisoned interrupt controller"))
+                })?
+                .clear_irq(self.irq_line())?;
         }
         drop(guard);
         Ok(())
@@ -218,12 +408,32 @@ impl MmioTransport {
         let interrupt = MmioInterrupt::with_event(intc, debug_log_target, event);
         let device_interrupt = interrupt.device_interrupt();
 
+        let bindings = Self::queue_bindings(&state);
         Ok(MmioTransport {
             state,
             interrupt,
             device_interrupt,
             shm_region_select: 0,
+            attachment_address: None,
+            lifecycle: LifecycleJournal::new(),
+            escrow: QueueEscrow::new(bindings),
+            quiesced_active: false,
+            stop_drain: None,
+            #[cfg(feature = "native-device-probe")]
+            irq_ack_hold: false,
+            #[cfg(feature = "native-device-probe")]
+            held_irq_acks: VecDeque::with_capacity(MAX_HELD_IRQ_ACKS),
         })
+    }
+
+    fn queue_bindings(state: &VirtioTransportState) -> Vec<QueueBinding> {
+        state
+            .queues
+            .iter()
+            .flatten()
+            .zip(state.queue_evts())
+            .map(|(queue, event)| QueueBinding::new(queue, event))
+            .collect()
     }
 
     /// Set the irq line for the device.
@@ -257,6 +467,1101 @@ impl MmioTransport {
             .queue_config
             .get(index)
             .is_some_and(|config| config.synchronous)
+    }
+
+    pub fn set_attachment_address(&mut self, address: u64) -> Result<(), ProviderFault> {
+        if self.attachment_address.is_some() || self.lifecycle.snapshot.request.is_some() {
+            return Err(ProviderFault::InvalidTransition);
+        }
+        self.attachment_address = Some(address);
+        Ok(())
+    }
+
+    pub fn lifecycle_snapshot(&self) -> LifecycleSnapshot {
+        self.lifecycle.snapshot
+    }
+
+    pub fn interrupt_transport(&self) -> &MmioInterrupt {
+        &self.interrupt
+    }
+
+    #[cfg(feature = "native-device-probe")]
+    pub fn diagnostic_irq_snapshot(&self) -> MmioIrqProbeSnapshot {
+        let probe = &self.interrupt.0.probe;
+        MmioIrqProbeSnapshot {
+            status: self.interrupt.status() as u32,
+            signal_attempts: probe.signal_attempts.load(Ordering::SeqCst),
+            signal_successes: probe.signal_successes.load(Ordering::SeqCst),
+            ack_writes: probe.ack_writes.load(Ordering::SeqCst),
+            ack_applied: probe.ack_applied.load(Ordering::SeqCst),
+            held_acks: self.held_irq_acks.len(),
+            ack_hold: self.irq_ack_hold,
+            overflow: probe.overflow.load(Ordering::SeqCst),
+        }
+    }
+
+    #[cfg(feature = "native-device-probe")]
+    fn diagnostic_apply_irq_ack(&self, value: u32) {
+        self.apply_irq_ack(value);
+        self.interrupt
+            .0
+            .probe
+            .increment(&self.interrupt.0.probe.ack_applied);
+    }
+
+    #[cfg(feature = "native-device-probe")]
+    fn diagnostic_apply_held_irq_ack(&self, value: u32) {
+        let mut held = self.interrupt.0.probe.lock_held_ack_mask();
+        self.diagnostic_apply_irq_ack(value & *held);
+        *held &= !value;
+    }
+
+    #[cfg(feature = "native-device-probe")]
+    pub fn diagnostic_hold_irq_acks(&mut self, hold: bool) -> Result<(), ProviderFault> {
+        if hold && self.interrupt.0.probe.overflow.load(Ordering::SeqCst) {
+            return Err(ProviderFault::DeviceState);
+        }
+        if hold && self.lifecycle.snapshot.stage != ProviderStage::Running {
+            return Err(ProviderFault::InvalidTransition);
+        }
+        self.irq_ack_hold = hold;
+        if !hold {
+            while let Some(value) = self.held_irq_acks.pop_front() {
+                self.diagnostic_apply_held_irq_ack(value);
+            }
+        }
+        if self.interrupt.0.probe.overflow.load(Ordering::SeqCst) {
+            return Err(ProviderFault::DeviceState);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "native-device-probe")]
+    fn diagnostic_observe_irq_ack(&mut self, value: u32) {
+        self.interrupt
+            .0
+            .probe
+            .increment(&self.interrupt.0.probe.ack_writes);
+        if self.irq_ack_hold && self.held_irq_acks.len() < MAX_HELD_IRQ_ACKS {
+            *self.interrupt.0.probe.lock_held_ack_mask() |= value;
+            self.held_irq_acks.push_back(value);
+            return;
+        }
+        if self.irq_ack_hold {
+            *self.interrupt.0.probe.lock_held_ack_mask() |= value;
+            self.interrupt
+                .0
+                .probe
+                .overflow
+                .store(true, Ordering::SeqCst);
+            self.irq_ack_hold = false;
+            while let Some(pending) = self.held_irq_acks.pop_front() {
+                self.diagnostic_apply_held_irq_ack(pending);
+            }
+            self.diagnostic_apply_held_irq_ack(value);
+            return;
+        }
+        self.diagnostic_apply_irq_ack(value);
+    }
+
+    pub fn preflight_quiesce(&self) -> Result<(), ProviderFault> {
+        #[cfg(feature = "native-device-probe")]
+        if !self.held_irq_acks.is_empty() || self.interrupt.0.probe.overflow.load(Ordering::SeqCst)
+        {
+            return Err(ProviderFault::DeviceState);
+        }
+        if self.attachment_address.is_none() {
+            return Err(ProviderFault::Unsupported);
+        }
+        if self.interrupt.0.notification_failed.load(Ordering::SeqCst) {
+            return Err(ProviderFault::Notification);
+        }
+        let device = self.state.device.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => ProviderFault::LockBusy,
+            TryLockError::Poisoned(_) => ProviderFault::DeviceLock,
+        })?;
+        let provider = device.state_provider().ok_or(ProviderFault::Unsupported)?;
+        if device.shm_region().is_some() {
+            return Err(ProviderFault::Unsupported);
+        }
+        provider.preflight()
+    }
+
+    pub fn begin_quiesce(&mut self, request: BarrierRequest) -> Result<(), LifecycleError> {
+        self.begin_quiesce_inner(request, true)
+    }
+
+    fn begin_quiesce_inner(
+        &mut self,
+        request: BarrierRequest,
+        preflight: bool,
+    ) -> Result<(), LifecycleError> {
+        if self.lifecycle.snapshot.stage != ProviderStage::Running
+            && (preflight || self.lifecycle.snapshot.stage != ProviderStage::Resuming)
+            || (preflight
+                && self.lifecycle.snapshot.accepted
+                && self.lifecycle.snapshot.failure.is_some())
+            || self
+                .lifecycle
+                .snapshot
+                .request
+                .is_some_and(|previous| previous.key == request.key)
+        {
+            return Err(self
+                .lifecycle
+                .error(request.key, ProviderFault::InvalidTransition));
+        }
+        if preflight {
+            self.preflight_quiesce()
+                .map_err(|fault| self.lifecycle.error(request.key, fault))?;
+        }
+        if Instant::now() >= request.deadline {
+            return Err(self.lifecycle.error(request.key, ProviderFault::Deadline));
+        }
+        let device = Arc::clone(&self.state.device);
+        let mut locked = device.try_lock().map_err(|error| {
+            self.lifecycle.error(
+                request.key,
+                match error {
+                    TryLockError::WouldBlock => ProviderFault::LockBusy,
+                    TryLockError::Poisoned(_) => ProviderFault::DeviceLock,
+                },
+            )
+        })?;
+        self.quiesced_active = locked.is_activated();
+        let provider = locked.state_provider_mut().ok_or_else(|| {
+            self.lifecycle
+                .error(request.key, ProviderFault::Unsupported)
+        })?;
+        // The journal precedes the provider call, including a delivered command
+        // whose subsequent worker wake fails.
+        self.lifecycle.begin(request, ProviderStage::Quiescing);
+        match provider.begin_quiesce(request) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                self.lifecycle.snapshot.accepted = error.accepted;
+                self.lifecycle.snapshot.quiesce_accepted = error.accepted;
+                if !error.accepted {
+                    self.lifecycle.snapshot.stage = ProviderStage::Running;
+                }
+                Err(self.lifecycle.fail(request.key, error.fault))
+            }
+        }
+    }
+
+    pub fn poll_stop(&mut self, request: BarrierRequest) -> Result<Poll<()>, LifecycleError> {
+        self.poll_stop_inner(request, false)
+    }
+
+    pub fn poll_cleanup(&mut self, request: BarrierRequest) -> Result<Poll<()>, LifecycleError> {
+        let snapshot = self.lifecycle.snapshot;
+        let accepted = snapshot.accepted
+            && matches!(
+                snapshot.stage,
+                ProviderStage::Stopping | ProviderStage::Stopped
+            );
+        let request = if accepted {
+            snapshot.request.ok_or_else(|| {
+                self.lifecycle
+                    .error(request.key, ProviderFault::ForeignBarrier)
+            })?
+        } else if Instant::now() >= request.deadline {
+            // Only an unaccepted participant receives a fresh admission window.
+            // An accepted native request, including its deadline, never changes.
+            BarrierRequest {
+                key: request.key,
+                deadline: Instant::now()
+                    .checked_add(std::time::Duration::from_secs(1))
+                    .ok_or_else(|| self.lifecycle.error(request.key, ProviderFault::Deadline))?,
+            }
+        } else {
+            request
+        };
+        let result = self.poll_stop_inner(request, true);
+        if self.lifecycle.snapshot.stage == ProviderStage::Stopped {
+            // Stopped is published only after real worker/queue reconciliation.
+            // This proves disposal, not success of the original timed operation.
+            return Ok(Poll::Ready(()));
+        }
+        if let Err(error) = result {
+            if !error.accepted
+                && matches!(
+                    error.fault,
+                    ProviderFault::LockBusy | ProviderFault::Deadline
+                )
+            {
+                self.lifecycle.snapshot = snapshot;
+                self.lifecycle
+                    .snapshot
+                    .previous_failure
+                    .get_or_insert(error);
+                return Ok(Poll::Pending);
+            }
+            return Err(error);
+        }
+        result
+    }
+
+    fn poll_stop_inner(
+        &mut self,
+        request: BarrierRequest,
+        cleanup: bool,
+    ) -> Result<Poll<()>, LifecycleError> {
+        #[cfg(feature = "native-device-probe")]
+        {
+            // Terminal cleanup completes original callbacks even if the
+            // diagnostic sample overflowed; it does not certify a coherent cut.
+            let _ = self.diagnostic_hold_irq_acks(false);
+        }
+        let snapshot = self.lifecycle.snapshot;
+        if matches!(
+            snapshot.stage,
+            ProviderStage::Stopping | ProviderStage::Stopped
+        ) {
+            return self.poll_terminal_stop(request, cleanup);
+        }
+        if Instant::now() >= request.deadline {
+            return Err(self.lifecycle.error(request.key, ProviderFault::Deadline));
+        }
+        let device = Arc::clone(&self.state.device);
+        let mut locked = match device.try_lock() {
+            Ok(locked) => locked,
+            Err(TryLockError::WouldBlock) => return Ok(Poll::Pending),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(self.lifecycle.error(request.key, ProviderFault::DeviceLock));
+            }
+        };
+        if let Some(provider) = locked.state_provider_mut() {
+            // Journal before the provider can accept any irreversible effect.
+            self.lifecycle.begin(request, ProviderStage::Stopping);
+            match provider.begin_terminal_stop(request) {
+                Ok(()) => return Ok(Poll::Pending),
+                Err(error) if !error.accepted && error.fault == ProviderFault::Unsupported => {
+                    self.lifecycle.snapshot = snapshot;
+                }
+                Err(error) => {
+                    self.lifecycle.snapshot.accepted = error.accepted;
+                    return Err(self.lifecycle.fail(request.key, error.fault));
+                }
+            }
+        }
+        let supported = locked
+            .state_provider()
+            .is_some_and(|provider| provider.preflight() != Err(ProviderFault::Unsupported));
+        if !supported {
+            self.lifecycle.begin(request, ProviderStage::Stopping);
+            // Inactive devices have no worker-owned queues to reset. Active
+            // legacy devices must explicitly acknowledge their existing reset.
+            if locked.is_activated() && !locked.reset() {
+                return Err(self.lifecycle.fail(request.key, ProviderFault::Unsupported));
+            }
+            self.lifecycle.expired(Instant::now());
+            self.lifecycle.snapshot.stage = ProviderStage::Stopped;
+            return match self.lifecycle.snapshot.failure {
+                Some(error) => Err(error),
+                None => Ok(Poll::Ready(())),
+            };
+        }
+        drop(locked);
+        match snapshot.stage {
+            ProviderStage::Running | ProviderStage::Resuming => {
+                self.begin_quiesce_inner(request, false)?;
+                self.begin_terminal_drain(request)?;
+                Ok(Poll::Pending)
+            }
+            ProviderStage::Quiescing | ProviderStage::Quiesced => {
+                self.begin_terminal_drain(request)?;
+                self.poll_terminal_drain(request, cleanup)
+            }
+            ProviderStage::Stopping | ProviderStage::Stopped => Err(self
+                .lifecycle
+                .error(request.key, ProviderFault::InvalidTransition)),
+        }
+    }
+
+    fn begin_terminal_drain(&mut self, request: BarrierRequest) -> Result<(), LifecycleError> {
+        let snapshot = self.lifecycle.snapshot;
+        let original = snapshot.request.ok_or_else(|| {
+            self.lifecycle
+                .error(request.key, ProviderFault::ForeignBarrier)
+        })?;
+        if original.key == request.key && original != request {
+            return Err(self
+                .lifecycle
+                .error(request.key, ProviderFault::ForeignBarrier));
+        }
+        let same_request = original.key == request.key;
+        self.stop_drain = Some(StopDrain {
+            provider_key: original.key,
+            complete: snapshot.stage == ProviderStage::Quiesced,
+            reconcile_failure: !same_request && snapshot.failure.is_some(),
+            completion_fault: None,
+        });
+        self.lifecycle.begin(request, ProviderStage::Stopping);
+        if same_request {
+            self.lifecycle.snapshot.failure = snapshot.failure;
+        }
+        Ok(())
+    }
+
+    fn poll_terminal_drain(
+        &mut self,
+        request: BarrierRequest,
+        cleanup: bool,
+    ) -> Result<Poll<()>, LifecycleError> {
+        self.lifecycle.expired(Instant::now());
+        let mut drain = self.stop_drain.ok_or_else(|| {
+            self.lifecycle
+                .error(request.key, ProviderFault::InvalidTransition)
+        })?;
+        let device = Arc::clone(&self.state.device);
+        let mut locked = match device.try_lock() {
+            Ok(locked) => locked,
+            Err(TryLockError::WouldBlock) => {
+                return self
+                    .lifecycle
+                    .snapshot
+                    .failure
+                    .map_or(Ok(Poll::Pending), Err);
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(self.lifecycle.fail(request.key, ProviderFault::DeviceLock));
+            }
+        };
+        let provider = locked
+            .state_provider_mut()
+            .ok_or_else(|| self.lifecycle.fail(request.key, ProviderFault::Unsupported))?;
+        if !drain.complete {
+            // Poll the original accepted owner, not its first-failure journal.
+            // Every fresh poll error belongs to this stop, even if its kind
+            // happens to equal the historical command/wake failure.
+            match provider.poll_quiesce(drain.provider_key) {
+                Ok(Poll::Pending) => {}
+                Ok(Poll::Ready(completion)) => {
+                    let returned = if self.quiesced_active {
+                        self.escrow.receive(completion.queues, &self.state.mem)
+                    } else if completion.queues.is_empty() {
+                        Ok(())
+                    } else {
+                        self.escrow
+                            .receive(completion.queues, &self.state.mem)
+                            .and(Err(ProviderFault::QueueCount))
+                    };
+                    if let Err(fault) = returned {
+                        self.lifecycle.fail(request.key, fault);
+                    }
+                    drain.complete = true;
+                    drain.completion_fault = completion.fault;
+                    self.stop_drain = Some(drain);
+                }
+                Err(fault) => {
+                    self.lifecycle.fail(request.key, fault);
+                }
+            }
+        }
+        let mut pending = !drain.complete;
+        let mut clean = true;
+        if drain.complete {
+            if drain.reconcile_failure
+                || (drain.provider_key != request.key && drain.completion_fault.is_some())
+                || (cleanup && drain.completion_fault == Some(ProviderFault::Deadline))
+            {
+                // A provider must independently prove real cleanup before a
+                // historical operation failure can remain history only.
+                match provider.validate_terminal_drain(drain.provider_key) {
+                    Ok(()) => {
+                        if let Some(fault) = drain.completion_fault {
+                            self.lifecycle.snapshot.previous_failure.get_or_insert(
+                                LifecycleError {
+                                    key: drain.provider_key,
+                                    stage: ProviderStage::Quiescing,
+                                    accepted: true,
+                                    fault,
+                                },
+                            );
+                        }
+                    }
+                    Err(ProviderFault::LockBusy) => pending = true,
+                    Err(fault) => {
+                        self.lifecycle.fail(request.key, fault);
+                        clean = false;
+                    }
+                }
+            } else if let Some(fault) = drain.completion_fault {
+                self.lifecycle.fail(request.key, fault);
+                clean = false;
+            }
+            let retained = if self.quiesced_active {
+                self.escrow.validate_retained(&self.state.mem)
+            } else {
+                self.state
+                    .queues
+                    .as_ref()
+                    .ok_or(ProviderFault::QueueCount)
+                    .and_then(|queues| {
+                        for queue in queues {
+                            let state = queue
+                                .capture_state()
+                                .map_err(|_| ProviderFault::QueueState)?;
+                            queue
+                                .validate_state(&self.state.mem, &state)
+                                .map_err(|_| ProviderFault::QueueState)?;
+                        }
+                        Ok(())
+                    })
+            };
+            if let Err(fault) = retained {
+                self.lifecycle.fail(request.key, fault);
+                clean = false;
+            }
+        }
+        if self.interrupt.0.notification_failed.load(Ordering::SeqCst) {
+            self.lifecycle
+                .fail(request.key, ProviderFault::Notification);
+            clean = false;
+        }
+        self.lifecycle.expired(Instant::now());
+        if !pending && clean {
+            self.lifecycle.snapshot.stage = ProviderStage::Stopped;
+        }
+        match self.lifecycle.snapshot.failure {
+            Some(error) => Err(error),
+            None => Ok(if pending {
+                Poll::Pending
+            } else {
+                Poll::Ready(())
+            }),
+        }
+    }
+
+    fn poll_terminal_stop(
+        &mut self,
+        request: BarrierRequest,
+        cleanup: bool,
+    ) -> Result<Poll<()>, LifecycleError> {
+        if self.lifecycle.check(request.key)? != request {
+            return Err(self
+                .lifecycle
+                .error(request.key, ProviderFault::ForeignBarrier));
+        }
+        if self.lifecycle.snapshot.stage == ProviderStage::Stopped {
+            return match self.lifecycle.snapshot.failure {
+                Some(error) => Err(error),
+                None => Ok(Poll::Ready(())),
+            };
+        }
+        if !self.lifecycle.snapshot.accepted {
+            return Err(self.lifecycle.snapshot.failure.unwrap_or_else(|| {
+                self.lifecycle
+                    .error(request.key, ProviderFault::InvalidTransition)
+            }));
+        }
+        if self.stop_drain.is_some() {
+            return self.poll_terminal_drain(request, cleanup);
+        }
+        self.lifecycle.expired(Instant::now());
+        let device = Arc::clone(&self.state.device);
+        let mut locked = match device.try_lock() {
+            Ok(locked) => locked,
+            Err(TryLockError::WouldBlock) => {
+                return match self.lifecycle.snapshot.failure {
+                    Some(error) => Err(error),
+                    None => Ok(Poll::Pending),
+                };
+            }
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(self.lifecycle.fail(request.key, ProviderFault::DeviceLock));
+            }
+        };
+        let result = match locked.state_provider_mut() {
+            Some(provider) => provider.poll_terminal_stop(request.key),
+            None => Err(ProviderFault::Unsupported),
+        };
+        match result {
+            Ok(Poll::Ready(())) => self.lifecycle.snapshot.stage = ProviderStage::Stopped,
+            Ok(Poll::Pending) => {}
+            Err(fault) => {
+                self.lifecycle.fail(request.key, fault);
+            }
+        }
+        if self.interrupt.0.notification_failed.load(Ordering::SeqCst) {
+            self.lifecycle
+                .fail(request.key, ProviderFault::Notification);
+        }
+        self.lifecycle.expired(Instant::now());
+        match self.lifecycle.snapshot.failure {
+            Some(error) => Err(error),
+            None => result.map_err(|fault| self.lifecycle.error(request.key, fault)),
+        }
+    }
+
+    pub fn poll_quiesce(&mut self, key: BarrierKey) -> Result<Poll<()>, LifecycleError> {
+        self.lifecycle.check(key)?;
+        if !matches!(
+            self.lifecycle.snapshot.stage,
+            ProviderStage::Quiescing | ProviderStage::Quiesced
+        ) {
+            return Err(self.lifecycle.error(key, ProviderFault::InvalidTransition));
+        }
+        if self.lifecycle.snapshot.stage == ProviderStage::Quiescing {
+            // Expiration is not cancellation: continue accepting late ownership.
+            self.lifecycle.expired(Instant::now());
+            let device = Arc::clone(&self.state.device);
+            let mut locked = match device.try_lock() {
+                Ok(locked) => locked,
+                Err(TryLockError::WouldBlock) => return Ok(Poll::Pending),
+                Err(TryLockError::Poisoned(_)) => {
+                    return Err(self.lifecycle.error(key, ProviderFault::DeviceLock));
+                }
+            };
+            let provider = locked
+                .state_provider_mut()
+                .ok_or_else(|| self.lifecycle.error(key, ProviderFault::Unsupported))?;
+            match provider.poll_quiesce(key) {
+                Ok(Poll::Pending) => {}
+                Ok(Poll::Ready(completion)) => {
+                    let result = if self.quiesced_active {
+                        self.escrow.receive(completion.queues, &self.state.mem)
+                    } else {
+                        // Inactive queues never left the transport. A provider
+                        // returning any queue here is still retained in escrow.
+                        if completion.queues.is_empty() {
+                            Ok(())
+                        } else {
+                            self.escrow
+                                .receive(completion.queues, &self.state.mem)
+                                .and(Err(ProviderFault::QueueCount))
+                        }
+                    };
+                    if let Err(fault) = result {
+                        self.lifecycle.fail(key, fault);
+                    }
+                    if let Some(fault) = completion.fault {
+                        self.lifecycle.fail(key, fault);
+                    }
+                    self.lifecycle.snapshot.stage = ProviderStage::Quiesced;
+                }
+                Err(fault) => {
+                    self.lifecycle.fail(key, fault);
+                }
+            }
+            self.lifecycle.expired(Instant::now());
+        }
+        if self.interrupt.0.notification_failed.load(Ordering::SeqCst) {
+            self.lifecycle.fail(key, ProviderFault::Notification);
+        }
+        if let Some(error) = self.lifecycle.snapshot.failure {
+            return Err(error);
+        }
+        Ok(
+            if self.lifecycle.snapshot.stage == ProviderStage::Quiesced {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            },
+        )
+    }
+
+    pub fn begin_resume(&mut self, request: BarrierRequest) -> Result<(), LifecycleError> {
+        let snapshot = self.lifecycle.snapshot;
+        if snapshot.stage != ProviderStage::Quiesced
+            || snapshot.request.is_none_or(|previous| {
+                previous.key.generation != request.key.generation || previous.key == request.key
+            })
+        {
+            return Err(self
+                .lifecycle
+                .error(request.key, ProviderFault::InvalidTransition));
+        }
+        if Instant::now() >= request.deadline {
+            return Err(self.lifecycle.error(request.key, ProviderFault::Deadline));
+        }
+        if self.interrupt.0.notification_failed.load(Ordering::SeqCst) {
+            return Err(self
+                .lifecycle
+                .error(request.key, ProviderFault::Notification));
+        }
+        let device = Arc::clone(&self.state.device);
+        let mut locked = device.try_lock().map_err(|error| {
+            self.lifecycle.error(
+                request.key,
+                match error {
+                    TryLockError::WouldBlock => ProviderFault::LockBusy,
+                    TryLockError::Poisoned(_) => ProviderFault::DeviceLock,
+                },
+            )
+        })?;
+        let provider = locked.state_provider_mut().ok_or_else(|| {
+            self.lifecycle
+                .error(request.key, ProviderFault::Unsupported)
+        })?;
+        let queues = if self.quiesced_active {
+            self.escrow
+                .take_for_resume()
+                .map_err(|fault| self.lifecycle.error(request.key, fault))?
+        } else {
+            Vec::new()
+        };
+        self.lifecycle.begin(request, ProviderStage::Resuming);
+        match provider.begin_resume(request, queues) {
+            ResumeAcceptance::Accepted => Ok(()),
+            ResumeAcceptance::AcceptedWithFailure(fault) => {
+                Err(self.lifecycle.fail(request.key, fault))
+            }
+            ResumeAcceptance::Rejected { queues, fault } => {
+                if self.quiesced_active {
+                    if let Err(return_fault) = self.escrow.receive(queues, &self.state.mem) {
+                        self.lifecycle.fail(request.key, return_fault);
+                    }
+                } else if !queues.is_empty() {
+                    let _ = self.escrow.receive(queues, &self.state.mem);
+                    self.lifecycle.fail(request.key, ProviderFault::QueueCount);
+                }
+                self.lifecycle.snapshot.accepted = false;
+                self.lifecycle.snapshot.stage = ProviderStage::Quiesced;
+                Err(self.lifecycle.fail(request.key, fault))
+            }
+        }
+    }
+
+    pub fn poll_resume(&mut self, key: BarrierKey) -> Result<Poll<()>, LifecycleError> {
+        self.lifecycle.check(key)?;
+        if self.lifecycle.snapshot.stage == ProviderStage::Running
+            && self.lifecycle.snapshot.accepted
+        {
+            // A completed same-key acknowledgement is terminal, even while peers
+            // are still pending. Preserve its existing late/fault outcome and
+            // current IRQ fault without re-running the provider or its queues.
+            if self.interrupt.0.notification_failed.load(Ordering::SeqCst) {
+                self.lifecycle.fail(key, ProviderFault::Notification);
+            }
+            return match self.lifecycle.snapshot.failure {
+                Some(error) => Err(error),
+                None => Ok(Poll::Ready(())),
+            };
+        }
+        if self.lifecycle.snapshot.stage != ProviderStage::Resuming {
+            return Err(self.lifecycle.error(key, ProviderFault::InvalidTransition));
+        }
+        self.lifecycle.expired(Instant::now());
+        let device = Arc::clone(&self.state.device);
+        let mut locked = match device.try_lock() {
+            Ok(locked) => locked,
+            Err(TryLockError::WouldBlock) => return Ok(Poll::Pending),
+            Err(TryLockError::Poisoned(_)) => {
+                return Err(self.lifecycle.error(key, ProviderFault::DeviceLock));
+            }
+        };
+        let provider = locked
+            .state_provider_mut()
+            .ok_or_else(|| self.lifecycle.error(key, ProviderFault::Unsupported))?;
+        let result = provider.poll_resume(key);
+        if let Err(fault) = result {
+            self.lifecycle.fail(key, fault);
+        }
+        if self.interrupt.0.notification_failed.load(Ordering::SeqCst) {
+            self.lifecycle.fail(key, ProviderFault::Notification);
+        }
+        self.lifecycle.expired(Instant::now());
+        if matches!(result, Ok(Poll::Ready(()))) {
+            // Late running acknowledgement is recorded, never backdated.
+            self.lifecycle.snapshot.stage = ProviderStage::Running;
+        }
+        if let Some(error) = self.lifecycle.snapshot.failure {
+            return Err(error);
+        }
+        result.map_err(|fault| self.lifecycle.error(key, fault))
+    }
+
+    /// Serialize the retained terminal cut, not admission of running workers.
+    pub fn capture_transport(&self, key: BarrierKey) -> Result<MmioTransportState, LifecycleError> {
+        self.lifecycle.check(key)?;
+        if self.lifecycle.snapshot.stage != ProviderStage::Quiesced {
+            return Err(self.lifecycle.error(key, ProviderFault::InvalidTransition));
+        }
+        #[cfg(feature = "native-device-probe")]
+        if !self.held_irq_acks.is_empty() || self.interrupt.0.probe.overflow.load(Ordering::SeqCst)
+        {
+            return Err(self.lifecycle.error(key, ProviderFault::DeviceState));
+        }
+        if let Some(error) = self.lifecycle.snapshot.failure {
+            return Err(error);
+        }
+        if self.interrupt.0.notification_failed.load(Ordering::SeqCst) {
+            return Err(self.lifecycle.error(key, ProviderFault::Notification));
+        }
+        let device = self.state.device.try_lock().map_err(|error| {
+            self.lifecycle.error(
+                key,
+                match error {
+                    TryLockError::WouldBlock => ProviderFault::LockBusy,
+                    TryLockError::Poisoned(_) => ProviderFault::DeviceLock,
+                },
+            )
+        })?;
+        if device.shm_region().is_some() {
+            return Err(self.lifecycle.error(key, ProviderFault::Unsupported));
+        }
+        let queues = if self.quiesced_active {
+            self.escrow.states()
+        } else {
+            self.state
+                .queues
+                .as_ref()
+                .ok_or(ProviderFault::QueueCount)
+                .and_then(|queues| {
+                    queues
+                        .iter()
+                        .map(|queue| queue.capture_state().map_err(|_| ProviderFault::QueueState))
+                        .collect()
+                })
+        }
+        .map_err(|fault| self.lifecycle.error(key, fault))?;
+        let state = MmioTransportState {
+            device_type: device.device_type(),
+            device_name: device.device_name().to_owned(),
+            attachment_address: self
+                .attachment_address
+                .ok_or_else(|| self.lifecycle.error(key, ProviderFault::DeviceState))?,
+            irq_line: self.interrupt.irq_line(),
+            avail_features: device.avail_features(),
+            acked_features: device.acked_features(),
+            features_select: self.state.features_select,
+            acked_features_select: self.state.acked_features_select,
+            queue_select: self.state.queue_select,
+            device_status: self.state.device_status,
+            config_generation: self.interrupt.config_generation(),
+            shm_region_select: self.shm_region_select,
+            interrupt_status: self.interrupt.status() as u32,
+            activated: self.quiesced_active,
+            queues,
+        };
+        drop(device);
+        self.validate_transport(&state)
+            .map_err(|fault| self.lifecycle.error(key, fault))?;
+        Ok(state)
+    }
+
+    pub fn validate_transport(&self, state: &MmioTransportState) -> Result<(), ProviderFault> {
+        self.validate_transport_install(state, false)
+    }
+
+    fn validate_transport_install(
+        &self,
+        state: &MmioTransportState,
+        restoring: bool,
+    ) -> Result<(), ProviderFault> {
+        let device = self.state.device.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => ProviderFault::LockBusy,
+            TryLockError::Poisoned(_) => ProviderFault::DeviceLock,
+        })?;
+        if state.device_type != device.device_type()
+            || state.device_name != device.device_name()
+            || Some(state.attachment_address) != self.attachment_address
+            || state.irq_line != self.interrupt.irq_line()
+            || state.avail_features != device.avail_features()
+            || state.acked_features & !state.avail_features != 0
+            || state.interrupt_status & !(VIRTIO_MMIO_INT_VRING | VIRTIO_MMIO_INT_CONFIG) != 0
+            || device.shm_region().is_some()
+            || state.device_status
+                & !(device_status::ACKNOWLEDGE
+                    | device_status::DRIVER
+                    | device_status::FEATURES_OK
+                    | device_status::DRIVER_OK
+                    | device_status::FAILED)
+                != 0
+            || state.activated != (state.device_status & device_status::DRIVER_OK != 0)
+            || (!restoring && state.activated != self.quiesced_active)
+        {
+            return Err(ProviderFault::DeviceState);
+        }
+        let base = state.device_status & !device_status::FAILED;
+        if !matches!(base, 0 | 1 | 3 | 11 | 15) {
+            return Err(ProviderFault::DeviceState);
+        }
+        let count = if let Some(returned) = &self.escrow.returned {
+            if !self.escrow.validated || self.escrow.rejected.is_some() {
+                return Err(ProviderFault::QueueState);
+            }
+            returned.len()
+        } else {
+            self.state
+                .queues
+                .as_ref()
+                .ok_or(ProviderFault::QueueCount)?
+                .len()
+        };
+        if count != state.queues.len() || count != self.state.queue_config.len() {
+            return Err(ProviderFault::QueueCount);
+        }
+        let event_idx = state.acked_features & (1 << VIRTIO_RING_F_EVENT_IDX) != 0;
+        for (index, saved) in state.queues.iter().enumerate() {
+            let queue = self
+                .escrow
+                .returned
+                .as_ref()
+                .and_then(|queues| queues.get(index).map(|queue| &queue.queue))
+                .or_else(|| {
+                    self.state
+                        .queues
+                        .as_ref()
+                        .and_then(|queues| queues.get(index))
+                })
+                .ok_or(ProviderFault::QueueCount)?;
+            queue
+                .capture_state()
+                .map_err(|_| ProviderFault::QueueState)?;
+            queue
+                .validate_state(&self.state.mem, saved)
+                .map_err(|_| ProviderFault::QueueState)?;
+            if saved.event_idx_enabled != (state.activated && event_idx) {
+                return Err(ProviderFault::QueueState);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn apply_transport(&mut self, state: &MmioTransportState) -> Result<(), ProviderFault> {
+        if self.lifecycle.snapshot.stage != ProviderStage::Quiesced
+            || self.lifecycle.snapshot.failure.is_some()
+        {
+            return Err(ProviderFault::InvalidTransition);
+        }
+        self.validate_transport(state)?;
+        let device = Arc::clone(&self.state.device);
+        let mut locked = device.try_lock().map_err(|_| ProviderFault::DeviceLock)?;
+        locked.set_acked_features(state.acked_features);
+        if let Some(queues) = &mut self.escrow.returned {
+            for (queue, saved) in queues.iter_mut().zip(&state.queues) {
+                queue.queue.apply_state(saved);
+            }
+        } else if let Some(queues) = &mut self.state.queues {
+            for (queue, saved) in queues.iter_mut().zip(&state.queues) {
+                queue.apply_state(saved);
+            }
+        }
+        self.state.features_select = state.features_select;
+        self.state.acked_features_select = state.acked_features_select;
+        self.state.queue_select = state.queue_select;
+        self.state.device_status = state.device_status;
+        self.interrupt
+            .0
+            .config_generation
+            .store(state.config_generation, Ordering::SeqCst);
+        self.shm_region_select = state.shm_region_select;
+        *self
+            .interrupt
+            .0
+            .status
+            .lock()
+            .map_err(|_| ProviderFault::DeviceLock)? = state.interrupt_status as usize;
+        self.quiesced_active = state.activated;
+        Ok(())
+    }
+
+    pub fn freeze_disk_tracking(
+        &self,
+        key: BarrierKey,
+        capture_id: [u8; 16],
+    ) -> Result<Option<DiskTrackingReceipt>, ProviderFault> {
+        self.capture_transport(key).map_err(|error| error.fault)?;
+        let device = self
+            .state
+            .device
+            .try_lock()
+            .map_err(|_| ProviderFault::DeviceLock)?;
+        device
+            .state_provider()
+            .ok_or(ProviderFault::Unsupported)?
+            .freeze_disk_tracking(key, capture_id)
+    }
+
+    pub fn settle_disk_tracking(
+        &self,
+        token: DiskGenerationToken,
+        settlement: DiskGenerationSettlement,
+    ) -> Result<(), ProviderFault> {
+        let device = self
+            .state
+            .device
+            .try_lock()
+            .map_err(|_| ProviderFault::DeviceLock)?;
+        device
+            .state_provider()
+            .ok_or(ProviderFault::Unsupported)?
+            .settle_disk_tracking(token, settlement)
+    }
+
+    pub fn flush_for_capture(&self, key: BarrierKey) -> Result<(), LifecycleError> {
+        self.capture_transport(key)?;
+        let device = self
+            .state
+            .device
+            .try_lock()
+            .map_err(|_| self.lifecycle.error(key, ProviderFault::DeviceLock))?;
+        let provider = device
+            .state_provider()
+            .ok_or_else(|| self.lifecycle.error(key, ProviderFault::Unsupported))?;
+        provider
+            .flush_for_capture(key)
+            .map_err(|fault| self.lifecycle.error(key, fault))
+    }
+
+    pub fn capture_device_state(&self, key: BarrierKey) -> Result<Vec<u8>, LifecycleError> {
+        self.lifecycle.check(key)?;
+        if self.lifecycle.snapshot.stage != ProviderStage::Quiesced {
+            return Err(self.lifecycle.error(key, ProviderFault::InvalidTransition));
+        }
+        if let Some(error) = self.lifecycle.snapshot.failure {
+            return Err(error);
+        }
+        let state = self.capture_transport(key)?;
+        let device = self.state.device.try_lock().map_err(|error| {
+            self.lifecycle.error(
+                key,
+                match error {
+                    TryLockError::WouldBlock => ProviderFault::LockBusy,
+                    TryLockError::Poisoned(_) => ProviderFault::DeviceLock,
+                },
+            )
+        })?;
+        let provider = device
+            .state_provider()
+            .ok_or_else(|| self.lifecycle.error(key, ProviderFault::Unsupported))?;
+        let payload = provider
+            .capture_payload(key)
+            .map_err(|fault| self.lifecycle.error(key, fault))?;
+        if payload.len() > provider.state_limit() as usize {
+            return Err(self.lifecycle.error(key, ProviderFault::DeviceState));
+        }
+        provider
+            .validate_payload(&payload)
+            .map_err(|fault| self.lifecycle.error(key, fault))?;
+        state
+            .validate_payload_binding(&payload)
+            .map_err(|fault| self.lifecycle.error(key, fault))?;
+        Ok(payload)
+    }
+
+    pub fn validate_device_state(&self, payload: &[u8]) -> Result<(), ProviderFault> {
+        let device = self
+            .state
+            .device
+            .try_lock()
+            .map_err(|_| ProviderFault::DeviceLock)?;
+        let provider = device.state_provider().ok_or(ProviderFault::Unsupported)?;
+        if payload.len() > provider.state_limit() as usize {
+            return Err(ProviderFault::DeviceState);
+        }
+        provider.validate_payload(payload)
+    }
+
+    pub fn apply_device_state(
+        &mut self,
+        key: BarrierKey,
+        payload: &[u8],
+    ) -> Result<(), LifecycleError> {
+        self.lifecycle.check(key)?;
+        if self.lifecycle.snapshot.stage != ProviderStage::Quiesced {
+            return Err(self.lifecycle.error(key, ProviderFault::InvalidTransition));
+        }
+        if let Some(error) = self.lifecycle.snapshot.failure {
+            return Err(error);
+        }
+        self.validate_device_state(payload)
+            .map_err(|fault| self.lifecycle.error(key, fault))?;
+        let device = Arc::clone(&self.state.device);
+        let mut locked = device
+            .try_lock()
+            .map_err(|_| self.lifecycle.error(key, ProviderFault::DeviceLock))?;
+        let provider = locked
+            .state_provider_mut()
+            .ok_or_else(|| self.lifecycle.error(key, ProviderFault::Unsupported))?;
+        provider
+            .apply_payload(payload)
+            .map_err(|fault| self.lifecycle.fail(key, fault))
+    }
+
+    pub fn prepare_restore(
+        &mut self,
+        request: BarrierRequest,
+        state: &MmioTransportState,
+        payload: &[u8],
+    ) -> Result<(), LifecycleError> {
+        if self.lifecycle.snapshot.request.is_some() || self.locked_device().is_activated() {
+            return Err(self
+                .lifecycle
+                .error(request.key, ProviderFault::InvalidTransition));
+        }
+        self.validate_transport_install(state, true)
+            .map_err(|fault| self.lifecycle.error(request.key, fault))?;
+        state
+            .validate_payload_binding(payload)
+            .map_err(|fault| self.lifecycle.error(request.key, fault))?;
+        self.validate_device_state(payload)
+            .map_err(|fault| self.lifecycle.error(request.key, fault))?;
+        let device = self.state.device.clone();
+        let mut device = device
+            .try_lock()
+            .map_err(|_| self.lifecycle.error(request.key, ProviderFault::DeviceLock))?;
+        device.set_acked_features(state.acked_features);
+        let provider = device.state_provider_mut().ok_or_else(|| {
+            self.lifecycle
+                .error(request.key, ProviderFault::Unsupported)
+        })?;
+        provider
+            .validate_restore(payload)
+            .map_err(|fault| self.lifecycle.error(request.key, fault))?;
+        self.lifecycle.begin(request, ProviderStage::Quiescing);
+        provider
+            .prepare_restore(
+                request,
+                payload,
+                crate::virtio::lifecycle::DormantDeviceContext {
+                    memory: self.state.mem.clone(),
+                    interrupt: self.device_interrupt.clone(),
+                    activated: state.activated,
+                    reclaim_policy: crate::virtio::lifecycle::RestoredReclaimPolicy::Disabled,
+                },
+            )
+            .map_err(|fault| self.lifecycle.fail(request.key, fault))?;
+        drop(device);
+        self.quiesced_active = state.activated;
+        if state.activated {
+            let queues = self
+                .state
+                .queues
+                .take()
+                .ok_or_else(|| self.lifecycle.fail(request.key, ProviderFault::QueueCount))?;
+            let queues = queues
+                .into_iter()
+                .zip(self.state.queue_evts())
+                .zip(&state.queues)
+                .map(|((mut queue, event), saved)| {
+                    queue.apply_state(saved);
+                    crate::virtio::device::DeviceQueue {
+                        queue,
+                        event: event.clone(),
+                    }
+                })
+                .collect();
+            self.escrow
+                .receive(queues, &self.state.mem)
+                .map_err(|fault| self.lifecycle.fail(request.key, fault))?;
+        }
+        self.lifecycle.snapshot.stage = ProviderStage::Quiesced;
+        self.apply_transport(state)
+            .map_err(|fault| self.lifecycle.fail(request.key, fault))
+    }
+
+    fn apply_irq_ack(&self, value: u32) {
+        if let Err(e) = self.interrupt.on_ack(value) {
+            self.interrupt
+                .0
+                .notification_failed
+                .store(true, Ordering::SeqCst);
+            warn!("Failed to clear irq line on ack: {e:?}");
+        }
     }
 
     fn check_device_status(&self, set: u32, clr: u32) -> bool {
@@ -294,7 +1599,10 @@ impl MmioTransport {
             .set_device_status(status, self.device_interrupt.clone(), true)
         {
             self.locked_device().set_acked_features(0);
+            #[cfg(feature = "native-device-probe")]
+            let _ = self.diagnostic_hold_irq_acks(false);
             self.interrupt.reset_status();
+            self.escrow = QueueEscrow::new(Self::queue_bindings(&self.state));
         }
     }
 }
@@ -323,7 +1631,7 @@ impl BusDevice for MmioTransport {
                         .with_queue(self.state.queue_select, 0, |q| q.ready as u32),
                     0x60 => self.interrupt.status() as u32,
                     0x70 => self.state.device_status,
-                    0xfc => self.state.config_generation,
+                    0xfc => self.interrupt.config_generation(),
                     0xb0..=0xbc => {
                         // For no SHM region or invalid region the kernel looks for length of -1
                         let (shm_base, shm_len) = if self.shm_region_select > 1 {
@@ -417,10 +1725,11 @@ impl BusDevice for MmioTransport {
                         }
                     }
                     0x64 => {
-                        if self.check_device_status(device_status::DRIVER_OK, 0)
-                            && let Err(e) = self.interrupt.on_ack(v)
-                        {
-                            warn!("Failed to clear irq line on ack: {e:?}");
+                        if self.check_device_status(device_status::DRIVER_OK, 0) {
+                            #[cfg(feature = "native-device-probe")]
+                            self.diagnostic_observe_irq_ack(v);
+                            #[cfg(not(feature = "native-device-probe"))]
+                            self.apply_irq_ack(v);
                         }
                     }
                     0x70 => self.set_device_status(v),
@@ -455,14 +1764,8 @@ impl BusDevice for MmioTransport {
     }
 
     fn interrupt(&self, irq_mask: u32) -> std::io::Result<()> {
-        if let Err(e) = self.interrupt.try_signal_status(irq_mask) {
-            warn!("Failed to signal interrupt: {e:?}");
-        }
-        // interrupt_evt() is safe to unwrap because the inner interrupt_evt is initialized in the
-        // constructor.
-        // write() is safe to unwrap because the inner syscall is tailored to be safe as well.
-        self.interrupt.event().write(1).unwrap();
-        Ok(())
+        self.interrupt
+            .signal(irq_mask, || self.interrupt.event().write(1))
     }
 }
 
@@ -685,7 +1988,7 @@ pub(crate) mod tests {
         d.read(0, 0x70, &mut buf[..]);
         assert_eq!(read_le_u32(&buf[..]), 0);
 
-        d.state.config_generation = 5;
+        d.interrupt.0.config_generation.store(5, Ordering::SeqCst);
         d.read(0, 0xfc, &mut buf[..]);
         assert_eq!(read_le_u32(&buf[..]), 5);
 
@@ -843,13 +2146,13 @@ pub(crate) mod tests {
 
         // Write to an invalid address in generic register range.
         write_le_u32(&mut buf[..], 0xf);
-        d.state.config_generation = 0;
+        d.interrupt.0.config_generation.store(0, Ordering::SeqCst);
         d.write(0, 0xfb, &buf[..]);
-        assert_eq!(d.state.config_generation, 0);
+        assert_eq!(d.interrupt.config_generation(), 0);
 
         // Write to an invalid length in generic register range.
         d.write(0, 0xfc, &buf[..2]);
-        assert_eq!(d.state.config_generation, 0);
+        assert_eq!(d.interrupt.config_generation(), 0);
 
         // Here we test writes/read into/from the device specific configuration space.
         let buf1 = vec![1; 0xeff];
@@ -1303,5 +2606,560 @@ pub(crate) mod tests {
                 4096
             );
         }
+    }
+    #[cfg(not(feature = "tee"))]
+    #[test]
+    fn lifecycle_real_rng_quiesces_inactive_provider_without_activation() {
+        use polly::event_manager::{BarrierGeneration, OperationId};
+        use std::time::Duration;
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let rng = Arc::new(Mutex::new(Rng::new().unwrap()));
+        let mut transport =
+            MmioTransport::new(mem, DummyIrqChip::new().into(), rng.clone()).unwrap();
+        transport.set_attachment_address(0x1000).unwrap();
+        let original = transport.state.queues.as_ref().unwrap()[0]
+            .capture_state()
+            .unwrap();
+        let request = BarrierRequest {
+            key: BarrierKey {
+                operation: OperationId(1),
+                generation: BarrierGeneration(1),
+            },
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        transport.preflight_quiesce().unwrap();
+        transport.begin_quiesce(request).unwrap();
+        assert!(transport.poll_quiesce(request.key).unwrap().is_ready());
+        assert_eq!(
+            transport.lifecycle_snapshot().stage,
+            ProviderStage::Quiesced
+        );
+        use utils::state::StateHeaderError;
+        let state = transport.capture_transport(request.key).unwrap();
+        let payload = transport.capture_device_state(request.key).unwrap();
+        state.validate_payload_binding(&payload).unwrap();
+        let mut wrong_magic = payload.clone();
+        wrong_magic[0] ^= 1;
+        assert!(matches!(
+            state.validate_payload_binding(&wrong_magic),
+            Err(ProviderFault::StateHeader(StateHeaderError::Magic { .. }))
+        ));
+        let mut wrong_schema = payload.clone();
+        wrong_schema[8..10].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(
+            state.validate_payload_binding(&wrong_schema),
+            Err(ProviderFault::StateHeader(StateHeaderError::Schema {
+                expected: 1,
+                found: 2
+            }))
+        );
+        for length in 0..10 {
+            assert_eq!(
+                state.validate_payload_binding(&payload[..length]),
+                Err(ProviderFault::DeviceState)
+            );
+        }
+        assert_eq!(transport.state.device_status, device_status::INIT);
+        assert_eq!(
+            transport.state.queues.as_ref().unwrap()[0]
+                .capture_state()
+                .unwrap(),
+            original
+        );
+        assert!(!rng.try_lock().expect("uncontended RNG").is_activated());
+    }
+
+    #[cfg(not(feature = "tee"))]
+    #[test]
+    fn lifecycle_shared_notifier_keeps_independent_status_and_ack() {
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let line = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let mut first = MmioTransport::with_interrupt_event(
+            mem.clone(),
+            DummyIrqChip::new().into(),
+            Arc::new(Mutex::new(Rng::new().unwrap())),
+            Arc::clone(&line),
+        )
+        .unwrap();
+        let mut second = MmioTransport::with_interrupt_event(
+            mem,
+            DummyIrqChip::new().into(),
+            Arc::new(Mutex::new(Rng::new().unwrap())),
+            Arc::clone(&line),
+        )
+        .unwrap();
+        first.state.device_status = 15;
+        second.state.device_status = 15;
+        first.interrupt(VIRTIO_MMIO_INT_VRING).unwrap();
+        second.interrupt(VIRTIO_MMIO_INT_CONFIG).unwrap();
+        assert_eq!(line.read().unwrap(), 2);
+        first.write(0, 0x64, &VIRTIO_MMIO_INT_VRING.to_le_bytes());
+        assert_eq!(first.interrupt.status(), 0);
+        assert_eq!(second.interrupt.status(), VIRTIO_MMIO_INT_CONFIG as usize);
+        drop(first);
+        second.interrupt(VIRTIO_MMIO_INT_VRING).unwrap();
+        assert_eq!(line.read().unwrap(), 1);
+        second.write(0, 0x64, &VIRTIO_MMIO_INT_CONFIG.to_le_bytes());
+        assert_eq!(second.interrupt.status(), VIRTIO_MMIO_INT_VRING as usize);
+    }
+
+    #[cfg(not(feature = "tee"))]
+    #[test]
+    fn lifecycle_transport_validation_preserves_negotiating_registers() {
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let mut transport = MmioTransport::new(
+            mem,
+            DummyIrqChip::new().into(),
+            Arc::new(Mutex::new(Rng::new().unwrap())),
+        )
+        .unwrap();
+        transport.set_attachment_address(0x1000).unwrap();
+        let original = transport.state.queues.as_ref().unwrap()[0]
+            .capture_state()
+            .unwrap();
+        let mut state = MmioTransportState {
+            device_type: 4,
+            device_name: "rng".into(),
+            attachment_address: 0x1000,
+            irq_line: None,
+            avail_features: transport.locked_device().avail_features(),
+            acked_features: 0,
+            features_select: u32::MAX,
+            acked_features_select: u32::MAX,
+            queue_select: u32::MAX,
+            device_status: 0,
+            config_generation: 9,
+            shm_region_select: u32::MAX,
+            interrupt_status: 0,
+            activated: false,
+            queues: vec![original.clone()],
+        };
+        state.queues[0].size = 3;
+        state.queues[0].desc_table = u64::MAX;
+        transport.validate_transport(&state).unwrap();
+        state.irq_line = Some(15);
+        assert_eq!(
+            transport.validate_transport(&state),
+            Err(ProviderFault::DeviceState)
+        );
+        assert!(transport.apply_transport(&state).is_err());
+        assert_eq!(
+            transport.state.queues.as_ref().unwrap()[0]
+                .capture_state()
+                .unwrap(),
+            original
+        );
+        assert_eq!(transport.state.features_select, 0);
+        assert_eq!(transport.state.device_status, 0);
+        assert_eq!(
+            transport.validate_device_state(&[]),
+            Err(ProviderFault::DeviceState)
+        );
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    #[test]
+    fn lifecycle_failed_eventfd_publication_survives_status_ack() {
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let line = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let mut transport = MmioTransport::with_interrupt_event(
+            mem,
+            DummyIrqChip::new().into(),
+            Arc::new(Mutex::new(Rng::new().unwrap())),
+            Arc::clone(&line),
+        )
+        .unwrap();
+        transport.state.device_status = 15;
+        line.write(u64::MAX - 1).unwrap();
+        assert!(transport.interrupt(VIRTIO_MMIO_INT_VRING).is_err());
+        assert!(
+            transport
+                .interrupt
+                .0
+                .notification_failed
+                .load(Ordering::SeqCst)
+        );
+        transport.write(0, 0x64, &VIRTIO_MMIO_INT_VRING.to_le_bytes());
+        assert_eq!(transport.interrupt.status(), 0);
+        assert!(
+            transport
+                .interrupt
+                .0
+                .notification_failed
+                .load(Ordering::SeqCst)
+        );
+        assert_eq!(line.read().unwrap(), u64::MAX - 1);
+    }
+
+    #[cfg(all(target_os = "linux", not(feature = "tee")))]
+    #[test]
+    fn lifecycle_resume_refuses_real_irq_failure_after_provider_acceptance() {
+        use polly::event_manager::{BarrierGeneration, OperationId};
+        use std::time::Duration;
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let line = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let mut transport = MmioTransport::with_interrupt_event(
+            memory,
+            DummyIrqChip::new().into(),
+            Arc::new(Mutex::new(Rng::new().unwrap())),
+            line.clone(),
+        )
+        .unwrap();
+        transport.set_attachment_address(0x1000).unwrap();
+        let cut = BarrierRequest {
+            key: BarrierKey {
+                operation: OperationId(1),
+                generation: BarrierGeneration(1),
+            },
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        transport.begin_quiesce(cut).unwrap();
+        assert!(transport.poll_quiesce(cut.key).unwrap().is_ready());
+        let resume = BarrierRequest {
+            key: BarrierKey {
+                operation: OperationId(2),
+                ..cut.key
+            },
+            ..cut
+        };
+        transport.begin_resume(resume).unwrap();
+        line.write(u64::MAX - 1).unwrap();
+        assert!(transport.interrupt(VIRTIO_MMIO_INT_VRING).is_err());
+        assert_eq!(
+            transport.poll_resume(resume.key).unwrap_err().fault,
+            ProviderFault::Notification
+        );
+        assert!(transport.lifecycle_snapshot().accepted);
+        assert!(transport.lifecycle_snapshot().failure.is_some());
+    }
+
+    #[cfg(all(
+        feature = "native-device-probe",
+        target_os = "linux",
+        not(feature = "tee")
+    ))]
+    fn irq_probe_rng_transport(line: Arc<EventFd>) -> MmioTransport {
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let mut transport = MmioTransport::with_interrupt_event(
+            memory,
+            DummyIrqChip::new().into(),
+            Arc::new(Mutex::new(Rng::new().unwrap())),
+            line,
+        )
+        .unwrap();
+        transport.set_attachment_address(0x1000).unwrap();
+        transport.set_irq_line(5);
+        for (offset, value) in [
+            (0x70, 1_u32),
+            (0x70, 3),
+            (0x24, 1),
+            (0x20, 1),
+            (0x70, 11),
+            (0x30, 0),
+            (0x38, 8),
+            (0x80, 0),
+            (0x90, 0x1000),
+            (0xa0, 0x2000),
+            (0x44, 1),
+            (0x70, 15),
+        ] {
+            transport.write(0, offset, &value.to_le_bytes());
+        }
+        assert!(transport.locked_device().is_activated());
+        transport
+    }
+
+    #[cfg(all(
+        feature = "native-device-probe",
+        target_os = "linux",
+        not(feature = "tee")
+    ))]
+    #[test]
+    fn irq_probe_held_original_ack_keeps_peer_status_independent_and_refuses_cut() {
+        use polly::event_manager::{BarrierGeneration, OperationId};
+        use std::time::Duration;
+        let line = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let mut first = irq_probe_rng_transport(line.clone());
+        let mut peer = irq_probe_rng_transport(line.clone());
+        first.diagnostic_hold_irq_acks(true).unwrap();
+        first.interrupt(VIRTIO_MMIO_INT_VRING).unwrap();
+        peer.interrupt(VIRTIO_MMIO_INT_VRING).unwrap();
+        first.write(0, 0x64, &VIRTIO_MMIO_INT_VRING.to_le_bytes());
+        peer.write(0, 0x64, &VIRTIO_MMIO_INT_VRING.to_le_bytes());
+        let held = first.diagnostic_irq_snapshot();
+        let completed = peer.diagnostic_irq_snapshot();
+        assert_eq!(
+            (
+                held.status,
+                held.ack_writes,
+                held.ack_applied,
+                held.held_acks
+            ),
+            (1, 1, 0, 1)
+        );
+        assert_eq!(
+            (
+                completed.status,
+                completed.ack_writes,
+                completed.ack_applied
+            ),
+            (0, 1, 1)
+        );
+        assert_eq!((held.signal_attempts, held.signal_successes), (1, 1));
+        let request = BarrierRequest {
+            key: BarrierKey {
+                operation: OperationId(1),
+                generation: BarrierGeneration(1),
+            },
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let failure = first.begin_quiesce(request).unwrap_err();
+        assert_eq!(failure.fault, ProviderFault::DeviceState);
+        assert!(!failure.accepted);
+        first.diagnostic_hold_irq_acks(false).unwrap();
+        first.diagnostic_hold_irq_acks(false).unwrap();
+        let released = first.diagnostic_irq_snapshot();
+        assert_eq!(
+            (
+                released.status,
+                released.ack_writes,
+                released.ack_applied,
+                released.held_acks
+            ),
+            (0, 1, 1, 0)
+        );
+        first.preflight_quiesce().unwrap();
+        assert_eq!(line.read().unwrap(), 2);
+    }
+
+    #[cfg(all(
+        feature = "native-device-probe",
+        target_os = "linux",
+        not(feature = "tee")
+    ))]
+    #[test]
+    fn irq_probe_release_preserves_newer_cause_without_replaying_irq() {
+        let line = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let mut transport = irq_probe_rng_transport(line.clone());
+        let peer = irq_probe_rng_transport(line.clone());
+        transport.diagnostic_hold_irq_acks(true).unwrap();
+        transport.interrupt(VIRTIO_MMIO_INT_VRING).unwrap();
+        transport.interrupt(VIRTIO_MMIO_INT_CONFIG).unwrap();
+        transport.write(
+            0,
+            0x64,
+            &(VIRTIO_MMIO_INT_VRING | VIRTIO_MMIO_INT_CONFIG).to_le_bytes(),
+        );
+        transport.write(0, 0x64, &VIRTIO_MMIO_INT_VRING.to_le_bytes());
+        transport.interrupt(VIRTIO_MMIO_INT_VRING).unwrap();
+        peer.interrupt(VIRTIO_MMIO_INT_VRING).unwrap();
+        assert_eq!(line.read().unwrap(), 4);
+
+        transport.diagnostic_hold_irq_acks(false).unwrap();
+        transport.diagnostic_hold_irq_acks(false).unwrap();
+        let released = transport.diagnostic_irq_snapshot();
+        assert_eq!(released.status, VIRTIO_MMIO_INT_VRING);
+        assert_eq!(
+            (
+                released.ack_writes,
+                released.ack_applied,
+                released.held_acks
+            ),
+            (2, 2, 0)
+        );
+        assert_eq!(
+            (released.signal_attempts, released.signal_successes),
+            (3, 3)
+        );
+        assert_eq!(peer.diagnostic_irq_snapshot().status, VIRTIO_MMIO_INT_VRING);
+        assert_eq!(line.read().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+
+        transport.write(0, 0x64, &VIRTIO_MMIO_INT_VRING.to_le_bytes());
+        assert_eq!(transport.diagnostic_irq_snapshot().status, 0);
+        assert_eq!(peer.diagnostic_irq_snapshot().status, VIRTIO_MMIO_INT_VRING);
+
+        transport.diagnostic_hold_irq_acks(true).unwrap();
+        transport.interrupt(VIRTIO_MMIO_INT_VRING).unwrap();
+        transport.write(0, 0x64, &VIRTIO_MMIO_INT_VRING.to_le_bytes());
+        transport.interrupt(VIRTIO_MMIO_INT_VRING).unwrap();
+        transport.write(0, 0x64, &VIRTIO_MMIO_INT_VRING.to_le_bytes());
+        transport.diagnostic_hold_irq_acks(false).unwrap();
+        let acknowledged = transport.diagnostic_irq_snapshot();
+        assert_eq!(acknowledged.status, 0);
+        assert_eq!((acknowledged.ack_writes, acknowledged.ack_applied), (5, 5));
+        assert_eq!(line.read().unwrap(), 2);
+        assert_eq!(line.read().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[cfg(all(
+        feature = "native-device-probe",
+        target_os = "linux",
+        not(feature = "tee")
+    ))]
+    #[test]
+    fn irq_probe_poisoned_hold_completes_without_clearing_causes() {
+        let line = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let mut transport = irq_probe_rng_transport(line.clone());
+        transport.diagnostic_hold_irq_acks(true).unwrap();
+        transport.interrupt(VIRTIO_MMIO_INT_VRING).unwrap();
+        transport.write(0, 0x64, &VIRTIO_MMIO_INT_VRING.to_le_bytes());
+        assert_eq!(line.read().unwrap(), 1);
+        let interrupt = transport.interrupt.clone();
+        assert!(
+            std::thread::spawn(move || {
+                let _held = interrupt.0.probe.lock_held_ack_mask();
+                panic!("poison diagnostic ACK ownership");
+            })
+            .join()
+            .is_err()
+        );
+
+        assert_eq!(
+            transport.diagnostic_hold_irq_acks(false),
+            Err(ProviderFault::DeviceState)
+        );
+        let snapshot = transport.diagnostic_irq_snapshot();
+        assert!(snapshot.overflow);
+        assert_eq!(snapshot.status, VIRTIO_MMIO_INT_VRING);
+        assert_eq!(
+            (
+                snapshot.ack_writes,
+                snapshot.ack_applied,
+                snapshot.held_acks
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(
+            transport.diagnostic_hold_irq_acks(false),
+            Err(ProviderFault::DeviceState)
+        );
+        assert_eq!(
+            transport.diagnostic_irq_snapshot().status,
+            VIRTIO_MMIO_INT_VRING
+        );
+        assert_eq!(
+            transport.preflight_quiesce(),
+            Err(ProviderFault::DeviceState)
+        );
+        assert_eq!(line.read().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[cfg(all(
+        feature = "native-device-probe",
+        target_os = "linux",
+        not(feature = "tee")
+    ))]
+    #[test]
+    fn irq_probe_hold_bound_completes_originals_and_marks_invalid_observation() {
+        let line = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let mut transport = irq_probe_rng_transport(line);
+        transport.diagnostic_hold_irq_acks(true).unwrap();
+        transport.interrupt(VIRTIO_MMIO_INT_VRING).unwrap();
+        for _ in 0..=crate::virtio::mmio::MAX_HELD_IRQ_ACKS {
+            transport.write(0, 0x64, &VIRTIO_MMIO_INT_VRING.to_le_bytes());
+        }
+        let snapshot = transport.diagnostic_irq_snapshot();
+        assert!(snapshot.overflow);
+        assert_eq!(snapshot.held_acks, 0);
+        assert_eq!(snapshot.status, 0);
+        assert_eq!(
+            snapshot.ack_writes,
+            (crate::virtio::mmio::MAX_HELD_IRQ_ACKS + 1) as u64
+        );
+        assert_eq!(snapshot.ack_applied, snapshot.ack_writes);
+        assert_eq!(
+            transport.preflight_quiesce(),
+            Err(ProviderFault::DeviceState)
+        );
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    #[test]
+    fn terminal_transport_drained_provider_rebinds_stop_key_and_blocks_capture() {
+        use crate::legacy::{IrqChipDevice, KvmIoapic};
+        use polly::event_manager::{BarrierGeneration, OperationId};
+        use std::time::Duration;
+
+        for already_quiesced in [false, true] {
+            let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+            let rng = Arc::new(Mutex::new(Rng::new().unwrap()));
+            let mut transport = MmioTransport::new(
+                memory,
+                Arc::new(Mutex::new(IrqChipDevice::new(Box::new(KvmIoapic {})))),
+                rng,
+            )
+            .unwrap();
+            transport.set_attachment_address(0x1000).unwrap();
+            let pause = BarrierRequest {
+                key: BarrierKey {
+                    operation: OperationId(1),
+                    generation: BarrierGeneration(1),
+                },
+                deadline: Instant::now() + Duration::from_secs(5),
+            };
+            transport.begin_quiesce(pause).unwrap();
+            if already_quiesced {
+                assert!(transport.poll_quiesce(pause.key).unwrap().is_ready());
+                transport.capture_transport(pause.key).unwrap();
+            }
+            let stop = BarrierRequest {
+                key: BarrierKey {
+                    operation: OperationId(2),
+                    ..pause.key
+                },
+                ..pause
+            };
+            assert!(transport.poll_stop(stop).unwrap().is_ready());
+            assert_eq!(transport.lifecycle_snapshot().stage, ProviderStage::Stopped);
+            assert!(transport.poll_stop(stop).unwrap().is_ready());
+            assert!(transport.capture_transport(stop.key).is_err());
+            assert!(transport.capture_transport(pause.key).is_err());
+            let changed_deadline = BarrierRequest {
+                deadline: stop.deadline + Duration::from_secs(1),
+                ..stop
+            };
+            assert_eq!(
+                transport.poll_stop(changed_deadline).unwrap_err().fault,
+                ProviderFault::ForeignBarrier
+            );
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    #[test]
+    fn terminal_transport_active_unsupported_reset_false_retains_owner_and_failure() {
+        use crate::legacy::{IrqChipDevice, KvmIoapic};
+        use polly::event_manager::{BarrierGeneration, OperationId};
+        use std::time::Duration;
+
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let vsock = Arc::new(Mutex::new(
+            Vsock::new(3, None, None, TsiFlags::HIJACK_INET, None, None).unwrap(),
+        ));
+        let mut transport = MmioTransport::new(
+            memory,
+            Arc::new(Mutex::new(IrqChipDevice::new(Box::new(KvmIoapic {})))),
+            vsock.clone(),
+        )
+        .unwrap();
+        transport.state.activate(transport.device_interrupt.clone());
+        assert!(vsock.lock().expect("actual vsock owner").is_activated());
+        let stop = BarrierRequest {
+            key: BarrierKey {
+                operation: OperationId(1),
+                generation: BarrierGeneration(1),
+            },
+            deadline: Instant::now() + Duration::from_secs(5),
+        };
+        let failure = transport.poll_stop(stop).unwrap_err();
+        assert_eq!(failure.fault, ProviderFault::Unsupported);
+        assert_eq!(
+            transport.lifecycle_snapshot().stage,
+            ProviderStage::Stopping
+        );
+        assert_eq!(transport.poll_stop(stop).unwrap_err(), failure);
+        assert!(vsock.lock().expect("retained vsock owner").is_activated());
+        assert!(transport.capture_device_state(stop.key).is_err());
+        assert!(transport.capture_transport(stop.key).is_err());
     }
 }
