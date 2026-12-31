@@ -25,6 +25,7 @@ use crate::virtio::bindings::{off64_t, pread64, preadv64, pwrite64, pwritev64};
 use crate::virtio::block::device::DiskProperties;
 use crate::virtio::{ReadView, WriteView};
 
+#[cfg(any(unix, feature = "blk"))]
 const IO_BATCH_SIZE: usize = 64;
 
 pub trait FileSetLen {
