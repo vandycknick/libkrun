@@ -148,6 +148,7 @@ pub struct Vmm<'a> {
     pub(crate) event_manager: EventManager,
     #[cfg(target_os = "macos")]
     pub(crate) shutdown_efd: Option<EventFd>,
+    pub(crate) _restore_files: Vec<std::fs::File>,
     pub(crate) _lifetime: PhantomData<&'a ()>,
 }
 impl Vmm<'_> {
