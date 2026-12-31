@@ -31,17 +31,22 @@ use arch::guest_memory::{
     NativeEffectsPermit,
 };
 use arch::guest_memory::{DirtyEffect, DirtyLocation, DirtyOperation};
-use arch::guest_memory::{DirtyFailure, MemoryDomain};
+use arch::guest_memory::{DirtyFailure, MemoryDomain, TrackingMode};
 use std::ops::Deref;
 use std::os::fd::{AsRawFd, RawFd};
 use std::sync::OnceLock;
 
+use crate::vmm::control::{CpuAck, CpuCommand, CpuSubmission};
+use crate::vmm::execution::{CpuExecutionInput, CpuExecutionState};
+use crate::vmm::linux::cpu_control::{
+    CpuDisposition, CpuMailbox, finish_native_command, submit_command,
+};
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+use crate::vmm::linux::execution::CpuCaptureConfig;
 #[cfg(target_arch = "x86_64")]
 use std::env;
 use std::result;
 use std::sync::Arc;
-#[cfg(not(test))]
-use std::sync::Barrier;
 use std::sync::atomic::{Ordering, fence};
 use std::thread;
 #[cfg(target_arch = "x86_64")]
@@ -102,6 +107,9 @@ pub(crate) const VCPU_RTSIG_OFFSET: i32 = 0;
 #[allow(dead_code)]
 #[derive(Debug)]
 pub enum Error {
+    ControlChannel,
+    SignalHandler(utils::errno::Error),
+
     DirtyMemory(DirtyFailure),
     GuestMemory(vm_memory::GuestMemoryError),
     GuestMemoryNotInitialized,
@@ -286,6 +294,9 @@ impl Display for Error {
         use self::Error::*;
 
         match self {
+            ControlChannel => write!(f, "vCPU control channel unavailable"),
+            SignalHandler(e) => write!(f, "Failed to register vCPU kick handler: {e}"),
+
             DirtyMemory(e) => write!(f, "KVM memory tracking: {e:?}"),
             GuestMemory(e) => write!(f, "KVM guest memory: {e}"),
             GuestMemoryNotInitialized => write!(f, "KVM guest memory is not fully initialized"),
@@ -608,7 +619,7 @@ pub struct Vm {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     supported_cpuid: CpuId,
     #[cfg(target_arch = "x86_64")]
-    supported_msrs: MsrList,
+    raw_msrs: MsrList,
     #[cfg(target_arch = "x86_64")]
     #[cfg(not(feature = "tee"))]
     retained_pit: Option<kvm_bindings::kvm_pit_state2>,
@@ -651,8 +662,7 @@ impl Vm {
             .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
             .map_err(Error::VmFd)?;
         #[cfg(target_arch = "x86_64")]
-        let supported_msrs =
-            arch::x86_64::msr::supported_guest_msrs(kvm).map_err(Error::GuestMSRs)?;
+        let raw_msrs = arch::x86_64::msr::raw_guest_msrs(kvm).map_err(Error::GuestMSRs)?;
 
         Ok(Vm {
             fd: Arc::new(VmFdOwner::new(vm_fd)),
@@ -661,7 +671,7 @@ impl Vm {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             supported_cpuid,
             #[cfg(target_arch = "x86_64")]
-            supported_msrs,
+            raw_msrs,
             #[cfg(target_arch = "x86_64")]
             retained_pit: None,
             #[cfg(target_arch = "x86_64")]
@@ -688,8 +698,7 @@ impl Vm {
             .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
             .map_err(Error::VmFd)?;
 
-        let supported_msrs =
-            arch::x86_64::msr::supported_guest_msrs(kvm).map_err(Error::GuestMSRs)?;
+        let raw_msrs = arch::x86_64::msr::raw_guest_msrs(kvm).map_err(Error::GuestMSRs)?;
 
         let cap = kvm_enable_cap {
             cap: KVM_CAP_EXIT_HYPERCALL,
@@ -709,7 +718,7 @@ impl Vm {
             fd: Arc::new(VmFdOwner::new(vm_fd)),
             next_mem_slot: 0,
             supported_cpuid,
-            supported_msrs,
+            raw_msrs,
             #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
             execution_controller_writes: [const { std::sync::atomic::AtomicU64::new(0) }; 5],
             tee,
@@ -732,8 +741,7 @@ impl Vm {
             .get_supported_cpuid(KVM_MAX_CPUID_ENTRIES)
             .map_err(Error::VmFd)?;
 
-        let supported_msrs =
-            arch::x86_64::msr::supported_guest_msrs(kvm).map_err(Error::GuestMSRs)?;
+        let raw_msrs = arch::x86_64::msr::raw_guest_msrs(kvm).map_err(Error::GuestMSRs)?;
 
         let mut cap = kvm_enable_cap {
             cap: KVM_CAP_EXIT_HYPERCALL,
@@ -755,7 +763,7 @@ impl Vm {
             fd: Arc::new(VmFdOwner::new(vm_fd)),
             next_mem_slot: 0,
             supported_cpuid,
-            supported_msrs,
+            raw_msrs,
             #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
             execution_controller_writes: [const { std::sync::atomic::AtomicU64::new(0) }; 5],
             tdx: Some(IntelTdx::new()),
@@ -769,10 +777,10 @@ impl Vm {
         &self.supported_cpuid
     }
 
-    /// Returns a ref to the supported `MsrList` for this Vm.
+    /// Unfiltered KVM inventory used to classify the live CPU model.
     #[cfg(target_arch = "x86_64")]
-    pub fn supported_msrs(&self) -> &MsrList {
-        &self.supported_msrs
+    pub fn raw_msrs(&self) -> &MsrList {
+        &self.raw_msrs
     }
 
     /// Initializes the guest memory.
@@ -1451,6 +1459,8 @@ pub struct Vcpu {
     cpuid: CpuId,
     #[cfg(target_arch = "x86_64")]
     msr_list: MsrList,
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    capture_config: CpuCaptureConfig,
     #[cfg(target_arch = "x86_64")]
     kernel_enomem_workaround: bool,
 
@@ -1464,8 +1474,22 @@ pub struct Vcpu {
     // The receiving end of the responses channel which will be given to the handler.
     response_receiver: Option<Receiver<VcpuResponse>>,
     // The transmitting end of the responses channel owned by the vcpu side.
-    #[cfg_attr(test, allow(dead_code))]
     response_sender: Sender<VcpuResponse>,
+    control_sender: Sender<CpuAck>,
+    control_receiver: Option<Receiver<CpuAck>>,
+    mailbox: CpuMailbox,
+    execution_cut: Option<Arc<CpuExecutionState>>,
+    execution_journal: Vec<(CpuCommand, CpuAck)>,
+    execution_stop_only: bool,
+    execution_time_ready: bool,
+    #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+    device_witness_source: bool,
+    retained_resources: Arc<VmFdOwner>,
+    memory_domain: Option<Arc<MemoryDomain>>,
+    #[cfg(all(feature = "native-control-probe", target_arch = "x86_64"))]
+    probe_park_state: ProbeParkJournal,
+    #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+    native_run_observer: NativeRunObserver,
 
     #[cfg(feature = "tee")]
     pm_sender: Sender<WorkerMessage>,
@@ -1540,7 +1564,7 @@ impl Vcpu {
 
     /// Registers a signal handler which makes use of TLS and kvm immediate exit to
     /// kick the vcpu running on the current thread, if there is one.
-    pub fn register_kick_signal_handler() {
+    pub fn register_kick_signal_handler() -> Result<()> {
         extern "C" fn handle_signal(_: c_int, _: *mut siginfo_t, _: *mut c_void) {
             // This is safe because it's temporarily aliasing the `Vcpu` object, but we are
             // only reading `vcpu.fd` which does not change for the lifetime of the `Vcpu`.
@@ -1553,7 +1577,7 @@ impl Vcpu {
         }
 
         register_signal_handler(sigrtmin() + VCPU_RTSIG_OFFSET, handle_signal)
-            .expect("Failed to register vcpu signal handler");
+            .map_err(Error::SignalHandler)
     }
 
     /// Constructs a new VCPU for `vm`.
@@ -1561,7 +1585,7 @@ impl Vcpu {
     /// # Arguments
     ///
     /// * `id` - Represents the CPU number between [0, max vcpus).
-    /// * `vm_fd` - The kvm `VmFd` for the virtual machine this vcpu will get attached to.
+    /// * `vm_owner` - Owns the native VM descriptor and registered RAM backing.
     /// * `cpuid` - The `CpuId` listing the supported capabilities of this vcpu.
     /// * `msr_list` - The `MsrList` listing the supported MSRs for this vcpu.
     /// * `io_bus` - The io-bus used to access port-io devices.
@@ -1569,16 +1593,22 @@ impl Vcpu {
     #[cfg(target_arch = "x86_64")]
     pub fn new_x86_64(
         id: u8,
-        vm_fd: &VmFd,
+        vm_owner: Arc<VmFdOwner>,
         cpuid: CpuId,
         msr_list: MsrList,
         io_bus: devices::Bus,
         exit_evt: EventFd,
         #[cfg(feature = "tee")] pm_sender: Sender<WorkerMessage>,
     ) -> Result<Self> {
+        if vm_owner.backing.get().is_none() {
+            return Err(Error::GuestMemoryNotInitialized);
+        }
+        let memory_domain = vm_owner.domain.get().cloned();
+        let vm_fd: &VmFd = &vm_owner;
         let kvm_vcpu = vm_fd.create_vcpu(id as u64).map_err(Error::VcpuFd)?;
         let (event_sender, event_receiver) = unbounded();
         let (response_sender, response_receiver) = unbounded();
+        let (control_sender, control_receiver) = unbounded();
 
         let kernel_enomem_workaround = if env::var_os("KRUN_ENOMEM_WORKAROUND").is_some() {
             debug!("Enabling ENOMEM workaround");
@@ -1594,13 +1624,40 @@ impl Vcpu {
             mmio_bus: None,
             exit_evt,
             io_bus,
-            cpuid,
-            msr_list,
+            cpuid: cpuid.clone(),
+            capture_config: CpuCaptureConfig {
+                logical_id: id,
+                host_cpuid: cpuid,
+                raw_msrs: msr_list.as_slice().to_vec(),
+                xsave_size: usize::try_from(vm_fd.check_extension_int(kvm_ioctls::Cap::Xsave2))
+                    .unwrap_or(0),
+                deadline_supported: vm_fd.check_extension(kvm_ioctls::Cap::TscDeadlineTimer),
+            },
+            msr_list: {
+                let mut filtered = msr_list;
+                filtered.retain(|index| arch::x86_64::msr::msr_should_serialize(*index));
+                filtered
+            },
             kernel_enomem_workaround,
             event_receiver,
             event_sender: Some(event_sender),
             response_receiver: Some(response_receiver),
             response_sender,
+            control_sender,
+            control_receiver: Some(control_receiver),
+            mailbox: CpuMailbox::new(),
+            execution_cut: None,
+            execution_journal: Vec::new(),
+            execution_stop_only: false,
+            execution_time_ready: false,
+            #[cfg(feature = "native-device-probe")]
+            device_witness_source: true,
+            retained_resources: vm_owner,
+            memory_domain,
+            #[cfg(feature = "native-control-probe")]
+            probe_park_state: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(feature = "native-device-probe")]
+            native_run_observer: NativeRunObserver::new(id),
             #[cfg(feature = "tee")]
             pm_sender,
         })
@@ -1611,14 +1668,20 @@ impl Vcpu {
     /// # Arguments
     ///
     /// * `id` - Represents the CPU number between [0, max vcpus).
-    /// * `vm_fd` - The kvm `VmFd` for the virtual machine this vcpu will get attached to.
+    /// * `vm_owner` - Owns the native VM descriptor and registered RAM backing.
     /// * `exit_evt` - An `EventFd` that will be written into when this vcpu exits.
     /// * `create_ts` - A timestamp used by the vcpu to calculate its lifetime.
     #[cfg(target_arch = "aarch64")]
-    pub fn new_aarch64(id: u8, vm_fd: &VmFd, exit_evt: EventFd) -> Result<Self> {
+    pub fn new_aarch64(id: u8, vm_owner: Arc<VmFdOwner>, exit_evt: EventFd) -> Result<Self> {
+        if vm_owner.backing.get().is_none() {
+            return Err(Error::GuestMemoryNotInitialized);
+        }
+        let memory_domain = vm_owner.domain.get().cloned();
+        let vm_fd: &VmFd = &vm_owner;
         let kvm_vcpu = vm_fd.create_vcpu(id as u64).map_err(Error::VcpuFd)?;
         let (event_sender, event_receiver) = unbounded();
         let (response_sender, response_receiver) = unbounded();
+        let (control_sender, control_receiver) = unbounded();
 
         Ok(Vcpu {
             fd: kvm_vcpu,
@@ -1626,10 +1689,22 @@ impl Vcpu {
             mmio_bus: None,
             exit_evt,
             mpidr: 0,
+            capture_config: CpuCaptureConfig {
+                init: kvm_bindings::kvm_vcpu_init::default(),
+            },
             event_receiver,
             event_sender: Some(event_sender),
             response_receiver: Some(response_receiver),
             response_sender,
+            control_sender,
+            control_receiver: Some(control_receiver),
+            mailbox: CpuMailbox::new(),
+            execution_cut: None,
+            execution_journal: Vec::new(),
+            execution_stop_only: false,
+            execution_time_ready: false,
+            retained_resources: vm_owner,
+            memory_domain,
         })
     }
 
@@ -1638,14 +1713,20 @@ impl Vcpu {
     /// # Arguments
     ///
     /// * `id` - Represents the CPU number between [0, max vcpus).
-    /// * `vm_fd` - The kvm `VmFd` for the virtual machine this vcpu will get attached to.
+    /// * `vm_owner` - Owns the native VM descriptor and registered RAM backing.
     /// * `exit_evt` - An `EventFd` that will be written into when this vcpu exits.
     /// * `create_ts` - A timestamp used by the vcpu to calculate its lifetime.
     #[cfg(target_arch = "riscv64")]
-    pub fn new_riscv64(id: u8, vm_fd: &VmFd, exit_evt: EventFd) -> Result<Self> {
+    pub fn new_riscv64(id: u8, vm_owner: Arc<VmFdOwner>, exit_evt: EventFd) -> Result<Self> {
+        if vm_owner.backing.get().is_none() {
+            return Err(Error::GuestMemoryNotInitialized);
+        }
+        let memory_domain = vm_owner.domain.get().cloned();
+        let vm_fd: &VmFd = &vm_owner;
         let kvm_vcpu = vm_fd.create_vcpu(id as u64).map_err(Error::VcpuFd)?;
         let (event_sender, event_receiver) = unbounded();
         let (response_sender, response_receiver) = unbounded();
+        let (control_sender, control_receiver) = unbounded();
 
         Ok(Vcpu {
             fd: kvm_vcpu,
@@ -1656,6 +1737,15 @@ impl Vcpu {
             event_sender: Some(event_sender),
             response_receiver: Some(response_receiver),
             response_sender,
+            control_sender,
+            control_receiver: Some(control_receiver),
+            mailbox: CpuMailbox::new(),
+            execution_cut: None,
+            execution_journal: Vec::new(),
+            execution_stop_only: false,
+            execution_time_ready: false,
+            retained_resources: vm_owner,
+            memory_domain,
         })
     }
 
@@ -1774,6 +1864,7 @@ impl Vcpu {
         }
 
         self.fd.vcpu_init(&kvi).map_err(Error::VcpuArmInit)?;
+        self.capture_config.init = kvi;
 
         // Must precede any register access; KVM returns -EPERM until finalized.
         if sve {
@@ -1819,35 +1910,161 @@ impl Vcpu {
         arch::riscv64::linux::kvm::detect_host_isa(&self.fd).map_err(Error::IsaDetection)
     }
 
+    #[cfg(all(feature = "native-control-probe", target_arch = "x86_64"))]
+    pub(crate) fn configure_control_probe(
+        &mut self,
+        entry: u64,
+        data_segment: u16,
+        mmio_bus: devices::Bus,
+    ) -> Result<()> {
+        self.mmio_bus = Some(mmio_bus);
+        self.fd
+            .set_cpuid2(&self.cpuid)
+            .map_err(Error::VcpuSetCpuid)?;
+        arch::x86_64::interrupts::set_lint(&self.fd).map_err(Error::LocalIntConfiguration)?;
+        let mut sregs = self.fd.get_sregs().map_err(Error::VcpuGetSregs)?;
+        sregs.cs.base = 0;
+        sregs.cs.selector = 0;
+        for segment in [&mut sregs.ds, &mut sregs.es, &mut sregs.ss] {
+            segment.base = u64::from(data_segment) << 4;
+            segment.selector = data_segment;
+        }
+        self.fd.set_sregs(&sregs).map_err(Error::VcpuSetSregs)?;
+        self.fd
+            .set_regs(&kvm_bindings::kvm_regs {
+                rip: entry,
+                rflags: 2,
+                rsp: 0xff0,
+                ..Default::default()
+            })
+            .map_err(Error::VcpuSetRegs)?;
+        self.fd
+            .set_mp_state(kvm_bindings::kvm_mp_state {
+                mp_state: kvm_bindings::KVM_MP_STATE_RUNNABLE,
+            })
+            .map_err(Error::VcpuSetMpState)
+    }
+
+    #[cfg(all(feature = "native-execution-probe", target_arch = "x86_64"))]
+    pub(crate) fn configure_execution_fixture(
+        &mut self,
+        entry: u64,
+        offline: bool,
+        vcpu_count: u8,
+    ) -> std::result::Result<(), String> {
+        let spec = VmSpec::new(self.id, vcpu_count, false, false, false)
+            .map_err(|e| format!("fixture/CPU-model: {e:?}"))?;
+        filter_cpuid(&mut self.cpuid, &spec).map_err(|e| format!("fixture/CPUID: {e:?}"))?;
+        self.fd
+            .set_cpuid2(&self.cpuid)
+            .map_err(|e| format!("fixture/SET_CPUID2: {e}"))?;
+        let mut sregs = self
+            .fd
+            .get_sregs()
+            .map_err(|e| format!("fixture/GET_SREGS: {e}"))?;
+        sregs.cs.base = 0;
+        sregs.cs.selector = 0;
+        self.fd
+            .set_sregs(&sregs)
+            .map_err(|e| format!("fixture/SET_SREGS: {e}"))?;
+        self.fd
+            .set_regs(&kvm_bindings::kvm_regs {
+                rip: entry,
+                rflags: 2,
+                ..Default::default()
+            })
+            .map_err(|e| format!("fixture/SET_REGS: {e}"))?;
+        self.fd
+            .set_mp_state(kvm_bindings::kvm_mp_state {
+                mp_state: if offline {
+                    kvm_bindings::KVM_MP_STATE_UNINITIALIZED
+                } else {
+                    kvm_bindings::KVM_MP_STATE_RUNNABLE
+                },
+            })
+            .map_err(|e| format!("fixture/SET_MP_STATE: {e}"))
+    }
+
+    pub fn retain_resources(&mut self, vm: &Vm) -> Result<()> {
+        if !Arc::ptr_eq(&self.retained_resources, &vm.fd) {
+            return Err(Error::GuestMemoryNotInitialized);
+        }
+        #[cfg(not(feature = "tee"))]
+        let domain = vm.memory.domain().ok_or(Error::GuestMemoryNotInitialized)?;
+        #[cfg(not(feature = "tee"))]
+        {
+            self.memory_domain = Some(Arc::clone(domain));
+        }
+        Ok(())
+    }
+
     /// Moves the vcpu to its own thread and constructs a VcpuHandle.
     /// The handle can be used to control the remote vcpu.
     pub fn start_threaded(mut self) -> Result<VcpuHandle> {
-        let event_sender = self.event_sender.take().unwrap();
-        let response_receiver = self.response_receiver.take().unwrap();
+        let managed = self.memory_domain.is_some();
+        let event_sender = self.event_sender.take().ok_or(Error::ControlChannel)?;
+        let response_receiver = self.response_receiver.take().ok_or(Error::ControlChannel)?;
+        let control_receiver = self.control_receiver.take().ok_or(Error::ControlChannel)?;
         let (init_tls_sender, init_tls_receiver) = unbounded();
+        #[cfg(all(feature = "native-control-probe", target_arch = "x86_64"))]
+        let probe_park_state = Arc::clone(&self.probe_park_state);
+        #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+        let native_run_observer = self.native_run_observer.clone();
         let vcpu_thread = thread::Builder::new()
             .name(format!("fc_vcpu {}", self.cpu_index()))
             .spawn(move || {
-                self.init_thread_local_data()
-                    .expect("Cannot cleanly initialize vcpu TLS.");
-
-                init_tls_sender
-                    .send(true)
-                    .expect("Cannot notify vcpu TLS initialization.");
+                let initialized = self.init_thread_local_data();
+                let ready = initialized.is_ok();
+                if init_tls_sender.send(initialized).is_err() || !ready {
+                    return;
+                }
 
                 self.run();
             })
             .map_err(Error::VcpuSpawn)?;
 
-        init_tls_receiver
-            .recv()
-            .expect("Error waiting for TLS initialization.");
+        match init_tls_receiver.recv() {
+            Ok(Ok(())) => (),
+            result => {
+                let _ = vcpu_thread.join();
+                return match result {
+                    Ok(Err(error)) => Err(error),
+                    _ => Err(Error::ControlChannel),
+                };
+            }
+        }
 
         Ok(VcpuHandle::new(
+            managed,
             event_sender,
             response_receiver,
+            control_receiver,
             vcpu_thread,
+            #[cfg(all(feature = "native-control-probe", target_arch = "x86_64"))]
+            probe_park_state,
+            #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+            native_run_observer,
         ))
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    pub(crate) fn initialize_aarch64_saved(
+        &mut self,
+        state: &crate::vmm::execution::kvm::ArmCpuState,
+    ) -> std::result::Result<(), String> {
+        let init = kvm_bindings::kvm_vcpu_init {
+            target: state.target,
+            features: state.features,
+        };
+        if init.features[0] & (1 << kvm_bindings::KVM_ARM_VCPU_SVE) != 0 {
+            return Err("kvm/arm64/sve-unqualified".into());
+        }
+        self.fd
+            .vcpu_init(&init)
+            .map_err(|e| format!("kvm/arm64/VCPU_INIT: {e}"))?;
+        self.capture_config.init = init;
+        self.mpidr = state.mpidr;
+        Ok(())
     }
 
     #[allow(unused)]
@@ -1982,6 +2199,10 @@ impl Vcpu {
             }
         }
 
+        // Count attempts, not successful guest entries: immediate_exit or MP state
+        // may prevent entry. Zero after all owners join is the conservative proof.
+        #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+        self.native_run_observer.record_attempt();
         match self.fd.run() {
             Ok(run) => match run {
                 #[cfg(feature = "tee")]
@@ -2017,12 +2238,12 @@ impl Vcpu {
                 }
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::IoIn(addr, data) => {
-                    self.io_bus.read(0, u64::from(addr), data);
+                    self.io_bus.read(u64::from(self.id), u64::from(addr), data);
                     Ok(VcpuEmulation::Handled)
                 }
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::IoOut(addr, data) => {
-                    self.io_bus.write(0, u64::from(addr), data);
+                    self.io_bus.write(u64::from(self.id), u64::from(addr), data);
                     Ok(VcpuEmulation::Handled)
                 }
                 #[cfg(feature = "tee")]
@@ -2051,13 +2272,13 @@ impl Vcpu {
                 }
                 VcpuExit::MmioRead(addr, data) => {
                     if let Some(ref mmio_bus) = self.mmio_bus {
-                        mmio_bus.read(0, addr, data);
+                        mmio_bus.read(u64::from(self.id), addr, data);
                     }
                     Ok(VcpuEmulation::Handled)
                 }
                 VcpuExit::MmioWrite(addr, data) => {
                     if let Some(ref mmio_bus) = self.mmio_bus {
-                        mmio_bus.write(0, addr, data);
+                        mmio_bus.write(u64::from(self.id), addr, data);
                     }
                     Ok(VcpuEmulation::Handled)
                 }
@@ -2067,7 +2288,11 @@ impl Vcpu {
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::IoapicEoi(vector) => {
                     if let Some(ref mmio_bus) = self.mmio_bus {
-                        mmio_bus.write(0, IOAPIC_EOI_ADDRESS, &u32::from(vector).to_ne_bytes());
+                        mmio_bus.write(
+                            u64::from(self.id),
+                            IOAPIC_EOI_ADDRESS,
+                            &u32::from(vector).to_ne_bytes(),
+                        );
                     }
                     Ok(VcpuEmulation::Handled)
                 }
@@ -2116,7 +2341,6 @@ impl Vcpu {
                 match e.errno() {
                     libc::EAGAIN => Ok(VcpuEmulation::Handled),
                     libc::EINTR => {
-                        self.fd.set_kvm_immediate_exit(0);
                         // Notify that this KVM_RUN was interrupted.
                         Ok(VcpuEmulation::Interrupted)
                     }
@@ -2142,8 +2366,11 @@ impl Vcpu {
     // This is the main loop of the `Running` state.
     fn running(&mut self) -> StateMachine<Self> {
         loop {
-            // Several queued requests can share one KVM kick.
+            // Clear before checking the mailbox, after KVM completed pending IO.
+            // A later kick must remain set until the next KVM_RUN.
+            self.fd.set_kvm_immediate_exit(0);
             match self.event_receiver.try_recv() {
+                Ok(VcpuEvent::Control(command)) => return self.control(command),
                 Ok(VcpuEvent::Pause(reply)) => {
                     let _ = reply.send(self.pause_response());
                     return StateMachine::next(Self::paused);
@@ -2191,6 +2418,253 @@ impl Vcpu {
             }
         }
     }
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn execution_command(
+        &mut self,
+        command: &CpuCommand,
+    ) -> std::result::Result<Option<Arc<CpuExecutionState>>, String> {
+        use crate::vmm::control::CpuCommandKind;
+        let permit = command
+            .native_effects
+            .as_deref()
+            .ok_or("kvm/native/effects-authority-missing")?;
+        let domain = self
+            .memory_domain
+            .as_ref()
+            .ok_or("kvm/native/memory-domain-unbound")?;
+        permit
+            .validate_domain(domain)
+            .map_err(|e| format!("kvm/native/authority: {e}"))?;
+        if domain.tracking_mode() != Some(TrackingMode::Capture) {
+            return Err("kvm/native/memory-tracking-not-finalized".into());
+        }
+        match command.kind {
+            #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+            CpuCommandKind::InitializeDeviceWitness => {
+                let Some(CpuExecutionInput::InitializeDeviceWitness(bootstrap)) =
+                    command.execution.as_deref()
+                else {
+                    return Err("source witness bootstrap input missing".into());
+                };
+                if self.id != 2
+                    || !self.device_witness_source
+                    || self
+                        .fd
+                        .get_mp_state()
+                        .map_err(|e| format!("witness/GET_MP_STATE: {e}"))?
+                        .mp_state
+                        != 1
+                {
+                    return Err("source witness requires original uninitialized AP2".into());
+                }
+                let state = self
+                    .execution_cut
+                    .as_mut()
+                    .ok_or("source witness requires original CPU cut")?;
+                let CpuExecutionState::Kvm(KvmCpuState::X86(cpu)) = Arc::make_mut(state) else {
+                    return Err("source witness native CPU backend mismatch".into());
+                };
+                if cpu.id != 2
+                    || cpu.mp_state != 1
+                    || bootstrap.special.values[6] != cpu.special.values[6]
+                {
+                    return Err("source witness retained identity/APIC base mismatch".into());
+                }
+                self.device_witness_source = false;
+                self.execution_time_ready = false;
+                cpu.regs = bootstrap.regs;
+                cpu.special = bootstrap.special.clone();
+                cpu.mp_state = 0;
+                let result = execution::initialize_device_witness(&self.fd, cpu, permit);
+                if result.is_err() {
+                    self.execution_stop_only = true;
+                }
+                result?;
+                Ok(None)
+            }
+            CpuCommandKind::CaptureExecution => {
+                self.execution_time_ready = false;
+                if command.execution.is_some() {
+                    return Err("capture has unexpected input".into());
+                }
+                if self.execution_cut.is_none() {
+                    let state =
+                        execution::capture_cpu(&self.fd, self.id, &self.capture_config, permit)?;
+                    // Native timer cancellation can partially fail. The original cut must already have an owner.
+                    self.execution_cut = Some(Arc::new(CpuExecutionState::Kvm(state)));
+                }
+                let state = self
+                    .execution_cut
+                    .as_ref()
+                    .ok_or("missing retained CPU cut")?;
+                let CpuExecutionState::Kvm(native) = state.as_ref() else {
+                    return Err("wrong CPU backend".into());
+                };
+                execution::fence_cpu_timer(&self.fd, native, permit)?;
+                Ok(Some(Arc::clone(state)))
+            }
+            CpuCommandKind::InstallExecution => {
+                #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+                {
+                    self.device_witness_source = false;
+                }
+                let Some(input) = command.execution.as_deref() else {
+                    return Err("install input missing".into());
+                };
+                let CpuExecutionInput::Install(CpuExecutionState::Kvm(state)) = input else {
+                    return Err("install CPU backend mismatch".into());
+                };
+                if state.id() != self.id {
+                    return Err("install logical CPU mismatch".into());
+                }
+                self.execution_time_ready = false;
+                self.execution_cut = Some(Arc::new(CpuExecutionState::Kvm(state.clone())));
+                let installed =
+                    execution::install_cpu(&self.fd, state, &self.capture_config, permit);
+                if installed.is_err() {
+                    self.execution_stop_only = true;
+                }
+                installed?;
+                Ok(None)
+            }
+            CpuCommandKind::PrepareExecutionTime => {
+                self.execution_time_ready = false;
+                let Some(input) = command.execution.as_deref() else {
+                    return Err("time input missing".into());
+                };
+                let CpuExecutionInput::PrepareTime(crate::vmm::execution::CpuTimePlan::Kvm(plan)) =
+                    input
+                else {
+                    return Err("time CPU backend mismatch".into());
+                };
+                let Some(state) = self.execution_cut.as_deref() else {
+                    return Err("time preparation requires retained cut".into());
+                };
+                let CpuExecutionState::Kvm(state) = state else {
+                    return Err("time retained backend mismatch".into());
+                };
+                execution::prepare_cpu_time(&self.fd, state, plan, permit)?;
+                self.execution_time_ready = true;
+                Ok(None)
+            }
+            _ => Err("not an execution command".into()),
+        }
+    }
+
+    fn acknowledge_command(&mut self, command: &CpuCommand) -> CpuAck {
+        use crate::vmm::control::CpuCommandKind;
+        let execution_kind = matches!(
+            command.kind,
+            CpuCommandKind::CaptureExecution
+                | CpuCommandKind::InstallExecution
+                | CpuCommandKind::PrepareExecutionTime
+        );
+        #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+        let execution_kind =
+            execution_kind || command.kind == CpuCommandKind::InitializeDeviceWitness;
+        if let Some((original, result)) = self.execution_journal.iter().find(|(original, _)| {
+            original.request == command.request
+                && original.barrier.key == command.barrier.key
+                && original.kind == command.kind
+        }) {
+            let mut result = result.clone();
+            if original.execution != command.execution {
+                result.result = Err("conflicting duplicate CPU execution command".into());
+                result.execution = None;
+            }
+            return result;
+        }
+        let was_running = self.mailbox.disposition() == CpuDisposition::Running;
+        let capture_without_retained = command.kind == CpuCommandKind::CaptureExecution
+            && self.mailbox.disposition() == CpuDisposition::Prepared
+            && self.execution_cut.is_none();
+        let mut ack = self.mailbox.apply(self.id, command.clone());
+        if ack.result.is_err() {
+            return ack;
+        }
+        if capture_without_retained {
+            self.mailbox.preparation_failed();
+            ack.result =
+                Err("prepared CPU refence requires an original retained execution cut".into());
+            return ack;
+        }
+        if command.kind == CpuCommandKind::Park && was_running {
+            self.execution_cut = None;
+            self.execution_journal.clear();
+            self.execution_time_ready = false;
+        }
+        if self.execution_stop_only && command.kind != CpuCommandKind::Stop {
+            self.mailbox.preparation_failed();
+            ack.result = Err("partial execution installation is stop-only".into());
+        } else if matches!(command.kind, CpuCommandKind::PrepareResume { .. }) {
+            // The ordinary cold-boot path has no retained execution cut.
+            if self.execution_cut.is_some() && !self.execution_time_ready {
+                self.mailbox.preparation_failed();
+                ack.result = Err("common execution clock not prepared".into());
+            }
+        }
+        if execution_kind && ack.result.is_ok() {
+            if self.execution_journal.len() >= 32 {
+                ack.result = Err("CPU execution journal limit".into());
+                return ack;
+            } else {
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+                match self.execution_command(command) {
+                    Ok(payload) => ack.execution = payload,
+                    Err(error) => {
+                        self.mailbox.preparation_failed();
+                        ack.result = Err(error);
+                    }
+                }
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                {
+                    ack.result = Err("execution backend unsupported".into());
+                }
+            }
+            let mut terminal = command.clone();
+            // The journal remembers the operation, not a completed native-effects obligation.
+            terminal.native_effects = None;
+            self.execution_journal.push((terminal, ack.clone()));
+        }
+        ack
+    }
+
+    fn control(&mut self, mut command: CpuCommand) -> StateMachine<Self> {
+        let ack = self.acknowledge_command(&command);
+        let ack = finish_native_command(&mut command, ack);
+        #[cfg(all(feature = "native-control-probe", target_arch = "x86_64"))]
+        let ack = {
+            let mut ack = ack;
+            if command.kind == crate::vmm::control::CpuCommandKind::Park && ack.result.is_ok() {
+                let state = self
+                    .fd
+                    .get_regs()
+                    .map(|regs| ProbeParkState {
+                        request: command.request,
+                        key: command.barrier.key,
+                        cpu_id: self.id,
+                        rip: regs.rip,
+                        rax: regs.rax,
+                    })
+                    .map_err(|error| format!("park register observation failed: {error}"));
+                if let Err(error) = &state {
+                    ack.result = Err(error.clone());
+                }
+                match self.probe_park_state.lock() {
+                    Ok(mut snapshot) => *snapshot = Some(state),
+                    Err(_) => ack.result = Err("park observation journal poisoned".to_owned()),
+                }
+            }
+            ack
+        };
+        // The VM journal, not the presence of a waiting API caller, owns this transition.
+        let _ = self.control_sender.send(ack);
+        match self.mailbox.disposition() {
+            CpuDisposition::Running => StateMachine::next(Self::running),
+            CpuDisposition::Parked | CpuDisposition::Prepared => StateMachine::next(Self::paused),
+            CpuDisposition::Stopped => StateMachine::finish(),
+        }
+    }
 
     #[cfg(target_arch = "x86_64")]
     fn pause_response(&self) -> result::Result<Option<u64>, String> {
@@ -2215,6 +2689,7 @@ impl Vcpu {
     // This is the main loop of the `Paused` state.
     fn paused(&mut self) -> StateMachine<Self> {
         match self.event_receiver.recv() {
+            Ok(VcpuEvent::Control(command)) => self.control(command),
             Ok(VcpuEvent::Pause(reply)) => {
                 let _ = reply.send(self.pause_response());
                 StateMachine::next(Self::paused)
@@ -2234,53 +2709,42 @@ impl Vcpu {
                 let _ = reply.send(result);
                 StateMachine::next(Self::paused)
             }
-            // Unhandled exit of the other end.
-            Err(_) => {
-                // Move to 'exited' state.
-                self.exit(VcpuResponse::Exited(FC_EXIT_CODE_GENERIC_ERROR))
-            }
+            Err(_) => StateMachine::finish(),
         }
     }
-
-    #[cfg(not(test))]
-    // Transition to the exited state.
     fn exit(&mut self, response: VcpuResponse) -> StateMachine<Self> {
-        self.response_sender
-            .send(response)
-            .expect("failed to send exit status");
-
-        if let Err(e) = self.exit_evt.write(1) {
-            error!("Failed signaling vcpu exit event: {e}");
+        self.mailbox.halt();
+        let _ = self.response_sender.send(response);
+        if let Err(error) = self.exit_evt.write(1) {
+            log::error!("Failed signaling vCPU exit event: {error}");
         }
-
-        // State machine reached its end.
-        StateMachine::next(Self::exited)
+        // musl pthread_exit may be forbidden by the process sandbox on guest shutdown.
+        StateMachine::next(Self::halted)
     }
 
-    #[cfg(not(test))]
-    // This is the main loop of the `Exited` state.
-    fn exited(&mut self) -> StateMachine<Self> {
-        // Wait indefinitely.
-        // The VMM thread will kill the entire process.
-        let barrier = Barrier::new(2);
-        barrier.wait();
-
-        StateMachine::finish()
+    fn halted(&mut self) -> StateMachine<Self> {
+        match self.event_receiver.recv() {
+            Ok(VcpuEvent::Pause(_) | VcpuEvent::Resume(_)) => StateMachine::next(Self::halted),
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            Ok(VcpuEvent::RestoreCounter { .. }) => StateMachine::next(Self::halted),
+            Ok(VcpuEvent::Control(command)) => {
+                let stop = command.kind == crate::vmm::control::CpuCommandKind::Stop;
+                let _ = self
+                    .control_sender
+                    .send(self.mailbox.apply(self.id, command));
+                if stop {
+                    StateMachine::finish()
+                } else {
+                    StateMachine::next(Self::halted)
+                }
+            }
+            Err(_) => StateMachine::finish(),
+        }
     }
 
     #[cfg(feature = "tdx")]
     pub fn tdx_secure_virt_prepare(&self, launcher: &mut tdx::launch::Launcher) {
-        use std::os::fd::AsRawFd;
         launcher.add_vcpu_fd(self.fd.as_raw_fd());
-    }
-
-    #[cfg(test)]
-    // In tests the main/vmm thread exits without 'exit()'ing the whole process.
-    // All channels get closed on the other side while this Vcpu thread is still running.
-    // This Vcpu thread should just do a clean finish without reporting back to the main thread.
-    fn exit(&mut self, _: VcpuResponse) -> StateMachine<Self> {
-        // State machine reached its end.
-        StateMachine::finish()
     }
 }
 
@@ -2289,7 +2753,6 @@ impl Drop for Vcpu {
         let _ = self.reset_thread_local_data();
     }
 }
-
 #[cfg(target_arch = "x86_64")]
 /// Structure holding VCPU kvm state.
 pub struct VcpuState {
@@ -2308,6 +2771,7 @@ pub struct VcpuState {
 #[derive(Debug)]
 /// List of events that the Vcpu can receive.
 pub enum VcpuEvent {
+    Control(CpuCommand),
     /// Pause the Vcpu.
     Pause(Sender<result::Result<Option<u64>, String>>),
     /// Event that should resume the Vcpu.
@@ -2332,43 +2796,300 @@ pub enum VcpuResponse {
 
 /// Wrapper over Vcpu that hides the underlying interactions with the Vcpu thread.
 pub struct VcpuHandle {
+    managed: bool,
     event_sender: Sender<VcpuEvent>,
     response_receiver: Receiver<VcpuResponse>,
-    // Rust JoinHandles have to be wrapped in Option if you ever plan on 'join()'ing them.
-    // We want to be able to join these threads in tests.
+    control_receiver: Receiver<CpuAck>,
     vcpu_thread: Option<thread::JoinHandle<()>>,
+    #[cfg(all(
+        any(feature = "native-control-probe", feature = "native-execution-probe"),
+        target_arch = "x86_64"
+    ))]
+    probe_ack_hold: std::sync::Mutex<ProbeAckHold>,
+    #[cfg(all(feature = "native-control-probe", target_arch = "x86_64"))]
+    probe_park_state: ProbeParkJournal,
+    #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+    native_run_observer: NativeRunObserver,
 }
 
 impl VcpuHandle {
-    pub fn new(
+    fn new(
+        managed: bool,
         event_sender: Sender<VcpuEvent>,
         response_receiver: Receiver<VcpuResponse>,
+        control_receiver: Receiver<CpuAck>,
         vcpu_thread: thread::JoinHandle<()>,
+        #[cfg(all(feature = "native-control-probe", target_arch = "x86_64"))]
+        probe_park_state: ProbeParkJournal,
+        #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+        native_run_observer: NativeRunObserver,
     ) -> Self {
         Self {
+            managed,
             event_sender,
             response_receiver,
+            control_receiver,
             vcpu_thread: Some(vcpu_thread),
+            #[cfg(all(
+                any(feature = "native-control-probe", feature = "native-execution-probe"),
+                target_arch = "x86_64"
+            ))]
+            probe_ack_hold: std::sync::Mutex::new(ProbeAckHold::default()),
+            #[cfg(all(feature = "native-control-probe", target_arch = "x86_64"))]
+            probe_park_state,
+            #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+            native_run_observer,
         }
     }
 
     pub fn send_event(&self, event: VcpuEvent) -> Result<()> {
-        // Use expect() to crash if the other thread closed this channel.
+        if self.managed || matches!(event, VcpuEvent::Control(_)) {
+            return Err(Error::ControlChannel);
+        }
         self.event_sender
             .send(event)
-            .expect("event sender channel closed on vcpu end.");
-        // Kick the vcpu so it picks up the message.
+            .map_err(|_| Error::ControlChannel)?;
         self.vcpu_thread
             .as_ref()
-            // Safe to unwrap since constructor make this 'Some'.
-            .unwrap()
+            .ok_or(Error::ControlChannel)?
             .kill(sigrtmin() + VCPU_RTSIG_OFFSET)
-            .map_err(Error::SignalVcpu)?;
+            .map_err(Error::SignalVcpu)
+    }
+    pub fn send_control(&self, command: CpuCommand) -> CpuSubmission {
+        if !self.managed && command.kind != crate::vmm::control::CpuCommandKind::Stop {
+            return CpuSubmission::Rejected("vCPU uses queued control".into());
+        }
+        #[cfg(all(
+            any(feature = "native-control-probe", feature = "native-execution-probe"),
+            target_arch = "x86_64"
+        ))]
+        if command.kind == crate::vmm::control::CpuCommandKind::Stop {
+            match self.probe_ack_hold.lock() {
+                Ok(mut hold) => hold.kind = None,
+                Err(_) => return CpuSubmission::Rejected("probe ACK gate poisoned".to_owned()),
+            }
+        }
+        submit_command(
+            &self.event_sender,
+            VcpuEvent::Control(command),
+            || match self.vcpu_thread.as_ref() {
+                Some(thread) => thread
+                    .kill(sigrtmin() + VCPU_RTSIG_OFFSET)
+                    .map_err(|error| error.to_string()),
+                None => Err("vCPU thread already reaped".to_owned()),
+            },
+        )
+    }
+
+    pub fn try_control_ack(&self) -> std::result::Result<Option<CpuAck>, String> {
+        #[cfg(all(
+            any(feature = "native-control-probe", feature = "native-execution-probe"),
+            target_arch = "x86_64"
+        ))]
+        {
+            let mut hold = self
+                .probe_ack_hold
+                .lock()
+                .map_err(|_| "probe ACK gate poisoned".to_owned())?;
+            if let Some(ack) = hold.pending.as_ref() {
+                if hold.kind == Some(ack.kind) {
+                    return Ok(None);
+                }
+                return Ok(hold.pending.take());
+            }
+            if let Some(ack) = self.receive_control_ack()? {
+                if hold.kind == Some(ack.kind) {
+                    hold.pending = Some(ack);
+                    return Ok(None);
+                }
+                return Ok(Some(ack));
+            }
+            Ok(None)
+        }
+        #[cfg(not(all(
+            any(feature = "native-control-probe", feature = "native-execution-probe"),
+            target_arch = "x86_64"
+        )))]
+        self.receive_control_ack()
+    }
+
+    fn receive_control_ack(&self) -> std::result::Result<Option<CpuAck>, String> {
+        match self.control_receiver.try_recv() {
+            Ok(ack) => Ok(Some(ack)),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Disconnected) => Err("vCPU ack channel closed".to_owned()),
+        }
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.vcpu_thread
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
+    }
+
+    pub fn reap(&mut self) -> std::result::Result<bool, String> {
+        if !self.is_finished() {
+            return Ok(false);
+        }
+        if let Some(thread) = self.vcpu_thread.take() {
+            thread
+                .join()
+                .map_err(|_| "vCPU owner thread panicked".to_owned())?;
+        }
+        Ok(true)
+    }
+
+    /// Retain before draining handles; the observation survives owner stop and join.
+    #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+    pub(crate) fn native_run_observer(&self) -> NativeRunObserver {
+        self.native_run_observer.clone()
+    }
+
+    #[cfg(all(
+        any(feature = "native-control-probe", feature = "native-execution-probe"),
+        target_arch = "x86_64"
+    ))]
+    pub(crate) fn set_probe_ack_hold(
+        &self,
+        kind: Option<crate::vmm::control::CpuCommandKind>,
+    ) -> std::result::Result<(), String> {
+        use crate::vmm::control::{CpuAckKind, CpuCommandKind};
+        let mut hold = self
+            .probe_ack_hold
+            .lock()
+            .map_err(|_| "probe ACK gate poisoned".to_owned())?;
+        hold.kind = kind.map(|kind| match kind {
+            CpuCommandKind::Park => CpuAckKind::Parked,
+            CpuCommandKind::PrepareResume { .. } => CpuAckKind::Prepared,
+            CpuCommandKind::Release => CpuAckKind::Released,
+            CpuCommandKind::Stop => CpuAckKind::Stopped,
+            CpuCommandKind::CaptureExecution => CpuAckKind::Captured,
+            CpuCommandKind::InstallExecution => CpuAckKind::Installed,
+            CpuCommandKind::PrepareExecutionTime => CpuAckKind::TimePrepared,
+            #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+            CpuCommandKind::InitializeDeviceWitness => CpuAckKind::DeviceWitnessInitialized,
+        });
         Ok(())
+    }
+
+    #[cfg(all(
+        any(feature = "native-control-probe", feature = "native-execution-probe"),
+        target_arch = "x86_64"
+    ))]
+    pub(crate) fn probe_held_ack(&self) -> std::result::Result<Option<CpuAck>, String> {
+        let hold = self
+            .probe_ack_hold
+            .lock()
+            .map_err(|_| "probe ACK gate poisoned".to_owned())?;
+        Ok(hold.pending.clone())
+    }
+
+    #[cfg(all(feature = "native-control-probe", target_arch = "x86_64"))]
+    pub(crate) fn probe_park_state(&self) -> std::result::Result<Option<ProbeParkState>, String> {
+        let snapshot = self
+            .probe_park_state
+            .lock()
+            .map_err(|_| "park observation journal poisoned".to_owned())?;
+        snapshot.clone().transpose()
     }
 
     pub fn response_receiver(&self) -> &Receiver<VcpuResponse> {
         &self.response_receiver
+    }
+}
+
+/// Per-owner diagnostic observation, never a guest-entry claim or a control registry.
+#[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+#[derive(Clone, Debug)]
+pub(crate) struct NativeRunObserver {
+    cpu_id: u8,
+    attempts: Arc<std::sync::atomic::AtomicU64>,
+}
+
+#[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+impl NativeRunObserver {
+    fn new(cpu_id: u8) -> Self {
+        Self {
+            cpu_id,
+            attempts: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+
+    fn record_attempt(&self) {
+        use std::sync::atomic::Ordering;
+        // Saturate rather than ever wrapping into a false zero-attempt proof.
+        let _ = self
+            .attempts
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                count.checked_add(1)
+            });
+    }
+
+    pub(crate) fn cpu_id(&self) -> u8 {
+        self.cpu_id
+    }
+
+    pub(crate) fn attempts(&self) -> std::result::Result<u64, String> {
+        let count = self.attempts.load(std::sync::atomic::Ordering::SeqCst);
+        if count == u64::MAX {
+            return Err("native KVM_RUN attempt counter exhausted".into());
+        }
+        Ok(count)
+    }
+}
+
+#[cfg(all(feature = "native-control-probe", target_arch = "x86_64"))]
+type ProbeParkJournal = Arc<std::sync::Mutex<Option<std::result::Result<ProbeParkState, String>>>>;
+
+#[cfg(all(feature = "native-control-probe", target_arch = "x86_64"))]
+#[derive(Clone, Debug)]
+pub(crate) struct ProbeParkState {
+    pub request: crate::vmm::control::RequestId,
+    pub key: polly::event_manager::BarrierKey,
+    pub cpu_id: u8,
+    pub rip: u64,
+    pub rax: u64,
+}
+
+#[cfg(all(
+    any(feature = "native-control-probe", feature = "native-execution-probe"),
+    target_arch = "x86_64"
+))]
+#[derive(Default)]
+struct ProbeAckHold {
+    kind: Option<crate::vmm::control::CpuAckKind>,
+    pending: Option<CpuAck>,
+}
+
+impl Drop for VcpuHandle {
+    fn drop(&mut self) {
+        if let Some(thread) = self.vcpu_thread.take() {
+            if !thread.is_finished() {
+                use crate::vmm::control::{CpuCommandKind, RequestId};
+                use polly::event_manager::{
+                    BarrierGeneration, BarrierKey, BarrierRequest, OperationId,
+                };
+                let _ = self.event_sender.send(VcpuEvent::Control(CpuCommand {
+                    request: RequestId(u64::MAX),
+                    barrier: BarrierRequest {
+                        key: BarrierKey {
+                            operation: OperationId(0),
+                            generation: BarrierGeneration(0),
+                        },
+                        deadline: std::time::Instant::now(),
+                    },
+                    kind: CpuCommandKind::Stop,
+                    execution: None,
+                    native_effects: None,
+                }));
+                let _ = thread.kill(sigrtmin() + VCPU_RTSIG_OFFSET);
+            }
+            // Event-owner cleanup reaps asynchronously. This is the fallback for
+            // construction failure or an API owner dropped outside that loop.
+            if thread.join().is_err() {
+                log::error!("vCPU owner thread panicked during terminal cleanup");
+            }
+        }
     }
 }
 
@@ -2381,34 +3102,21 @@ enum VcpuEmulation {
 
 #[cfg(test)]
 mod tests {
-    use crossbeam_channel::{bounded, unbounded};
+    #[cfg(target_arch = "x86_64")]
+    use crossbeam_channel::bounded;
     use libc::{_SC_PAGESIZE, sysconf};
     use std::sync::{Arc, Barrier};
 
-    use super::*;
     #[cfg(target_arch = "aarch64")]
     use crate::vmm::builder::Payload;
     #[cfg(target_arch = "aarch64")]
     use crate::vmm::builder::create_guest_memory;
+    use crate::vmm::linux::vstate::*;
     use devices;
     #[cfg(target_arch = "x86_64")]
     use devices::legacy::KvmIoapic;
 
     use utils::signal::validate_signal_num;
-
-    // In tests we need to close any pending Vcpu threads on test completion.
-    impl Drop for VcpuHandle {
-        fn drop(&mut self) {
-            // Make sure the Vcpu is out of KVM_RUN.
-            let (reply, _) = bounded(1);
-            self.send_event(VcpuEvent::Pause(reply)).unwrap();
-            // Close the original channel so that the Vcpu thread errors and goes to exit state.
-            let (event_sender, _event_receiver) = unbounded();
-            self.event_sender = event_sender;
-            // Wait for the Vcpu thread to finish execution
-            self.vcpu_thread.take().unwrap().join().unwrap();
-        }
-    }
 
     fn host_page_size() -> usize {
         unsafe { sysconf(_SC_PAGESIZE).try_into().unwrap() }
@@ -2431,9 +3139,9 @@ mod tests {
         {
             vcpu = Vcpu::new_x86_64(
                 1,
-                vm.fd(),
+                vm.fd_owner(),
                 vm.supported_cpuid().clone(),
-                vm.supported_msrs().clone(),
+                vm.raw_msrs().clone(),
                 devices::Bus::new(),
                 exit_evt,
             )
@@ -2441,7 +3149,7 @@ mod tests {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            vcpu = Vcpu::new_aarch64(1, vm.fd(), exit_evt).unwrap();
+            vcpu = Vcpu::new_aarch64(1, vm.fd_owner(), exit_evt).unwrap();
         }
 
         (vm, vcpu, gm)
@@ -2552,7 +3260,7 @@ mod tests {
         // Try it for when vcpu id is 0.
         let mut vcpu = Vcpu::new_aarch64(
             0,
-            vm.fd(),
+            vm.fd_owner(),
             EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
         )
         .unwrap();
@@ -2565,7 +3273,7 @@ mod tests {
         // Try it for when vcpu id is NOT 0.
         let mut vcpu = Vcpu::new_aarch64(
             1,
-            vm.fd(),
+            vm.fd_owner(),
             EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
         )
         .unwrap();
@@ -2618,7 +3326,7 @@ mod tests {
 
     #[test]
     fn test_vcpu_kick() {
-        Vcpu::register_kick_signal_handler();
+        Vcpu::register_kick_signal_handler().unwrap();
         let (vm, mut vcpu, _mem) = setup_vcpu(0x1000);
 
         let mut kvm_run =
@@ -2681,5 +3389,107 @@ mod tests {
 
         assert_eq!(pause_reply.try_recv(), Ok(Ok(None)));
         assert_eq!(next_pause_reply.try_recv(), Ok(Ok(None)));
+    }
+
+    #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
+    #[test]
+    fn control_authority_is_fixed_before_the_vcpu_starts() {
+        use crate::vmm::control::{CpuAckKind, CpuCommandKind, RequestId};
+        use arch::guest_memory::BackingKind;
+        use polly::event_manager::{BarrierGeneration, BarrierKey, BarrierRequest, OperationId};
+        use std::time::Instant;
+
+        Vcpu::register_kick_signal_handler().unwrap();
+        let command = |generation| CpuCommand {
+            request: RequestId(generation),
+            barrier: BarrierRequest {
+                key: BarrierKey {
+                    operation: OperationId(generation),
+                    generation: BarrierGeneration(generation),
+                },
+                deadline: Instant::now() + Duration::from_secs(2),
+            },
+            kind: CpuCommandKind::Park,
+            execution: None,
+            native_effects: None,
+        };
+        let (_vm, vcpu, _memory) = setup_vcpu(4096);
+        let queued = vcpu.start_threaded().unwrap();
+        assert!(matches!(
+            queued.send_control(command(0)),
+            CpuSubmission::Rejected(_)
+        ));
+        let (reply, response) = bounded(1);
+        queued.send_event(VcpuEvent::Pause(reply)).unwrap();
+        assert_eq!(response.recv_timeout(Duration::from_secs(2)), Ok(Ok(None)));
+
+        let (mut vm, mut vcpu, memory) = setup_vcpu(4096);
+        let (domain, construction, mut control) =
+            MemoryDomain::construct(memory, 4096, BackingKind::Boot).unwrap();
+        vm.bind_memory_domain(domain).unwrap();
+        control.finish_untracked(construction).unwrap();
+        vcpu.retain_resources(&vm).unwrap();
+        let managed = vcpu.start_threaded().unwrap();
+        let (reply, _) = bounded(1);
+        assert!(matches!(
+            managed.send_event(VcpuEvent::Resume(reply)),
+            Err(Error::ControlChannel)
+        ));
+        // A CPU that has never been released still belongs to the bootstrap barrier.
+        for generation in [1, 0] {
+            let park = command(generation);
+            assert!(matches!(
+                managed.send_control(park.clone()),
+                CpuSubmission::Accepted { kick_error: None }
+            ));
+            let ack = managed
+                .control_receiver
+                .recv_deadline(park.barrier.deadline)
+                .unwrap();
+            assert_eq!(ack.kind, CpuAckKind::Parked);
+            assert_eq!(ack.key, park.barrier.key);
+            assert_eq!(ack.request, park.request);
+            assert_eq!(ack.result.is_ok(), generation == 0);
+        }
+    }
+
+    #[cfg(feature = "native-device-probe")]
+    #[test]
+    fn kvm_execution_native_run_observer_retains_attempts_after_owner_join() {
+        use crate::vmm::linux::vstate::NativeRunObserver;
+        let owner = NativeRunObserver::new(2);
+        let retained = owner.clone();
+        let other_cpu = NativeRunObserver::new(3);
+        assert_eq!(retained.attempts().unwrap(), 0);
+        let thread = std::thread::spawn(move || {
+            owner.record_attempt();
+            owner.record_attempt();
+        });
+        thread.join().unwrap();
+        assert_eq!(retained.cpu_id(), 2);
+        assert_eq!(retained.attempts().unwrap(), 2);
+        assert_eq!(other_cpu.cpu_id(), 3);
+        assert_eq!(other_cpu.attempts().unwrap(), 0);
+        let after_handles_drain = retained.clone();
+        drop(retained);
+        assert_eq!(after_handles_drain.attempts().unwrap(), 2);
+    }
+
+    #[cfg(feature = "native-device-probe")]
+    #[test]
+    fn kvm_execution_native_run_observer_never_wraps_into_zero_proof() {
+        use crate::vmm::linux::vstate::NativeRunObserver;
+        let observer = NativeRunObserver {
+            cpu_id: 2,
+            attempts: Arc::new(std::sync::atomic::AtomicU64::new(u64::MAX - 1)),
+        };
+        observer.record_attempt();
+        assert!(observer.attempts().is_err());
+        observer.record_attempt();
+        assert!(observer.attempts().is_err());
+        assert_eq!(
+            observer.attempts.load(std::sync::atomic::Ordering::SeqCst),
+            u64::MAX
+        );
     }
 }
