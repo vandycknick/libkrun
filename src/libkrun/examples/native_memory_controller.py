@@ -456,18 +456,17 @@ def image_record(directory: Path, mode: str, baseline: int | None) -> dict:
             or stats["logical_bytes"] != metadata["packed_len"]
             or stats["layout_bytes_written"] != (directory / "memory-layout.json").stat().st_size):
         raise ValueError("native RAM image accounting/cut mismatch")
-    dirty_units = (key for key, _ in itertools.groupby(
+    dirty_units = tuple(key for key, _ in itertools.groupby(
         page * metadata["granule"] // CHUNK_SIZE
         for page in range(metadata["page_count"]) if marked(bitmap, page)))
-    # Reflink captures read identity-expanded units; rebuilds read dirty pages
-    # and copy clean baseline bytes. Both hash precisely the affected units.
-    expanded = sum(min(CHUNK_SIZE, metadata["packed_len"] - unit * CHUNK_SIZE)
-                   for unit in (key for key, _ in itertools.groupby(
-                       page * metadata["granule"] // CHUNK_SIZE
-                       for page in range(metadata["page_count"]) if marked(bitmap, page))))
-    dirty_bytes = metadata["dirty_pages"] * metadata["granule"]
+    covered = stats["live_bytes_read"] + stats["known_zero_bytes_skipped"]
     if mode == "incremental":
-        if stats["live_bytes_read"] not in (dirty_bytes, expanded):
+        # Reflinks cover whole identity units; rebuilds cover dirty pages.
+        # Either path can skip reads for pages proven to be zero.
+        expanded = sum(min(CHUNK_SIZE, metadata["packed_len"] - unit * CHUNK_SIZE)
+                       for unit in dirty_units)
+        dirty_bytes = metadata["dirty_pages"] * metadata["granule"]
+        if covered not in (dirty_bytes, expanded):
             raise ValueError("native writer live-read accounting differs from selected units")
         if (stats["full_bytes_written"]
                 or stats["overlay_bytes_written"] > dirty_bytes
@@ -475,7 +474,7 @@ def image_record(directory: Path, mode: str, baseline: int | None) -> dict:
                 or stats["explicit_zero_bytes_written"] > stats["overlay_bytes_written"]):
             raise ValueError("native dirty overlay accounting mismatch")
     else:
-        if (stats["live_bytes_read"] + stats["known_zero_bytes_skipped"] != metadata["packed_len"]
+        if (covered != metadata["packed_len"]
                 or any(stats[key] for key in ("baseline_bytes_read", "baseline_bytes_written",
                                              "overlay_bytes_written", "explicit_zero_bytes_written"))):
             raise ValueError("native full writer claims incremental work or incomplete coverage")
@@ -1123,6 +1122,25 @@ class DirtyOracleTests(unittest.TestCase):
             path.write_text(json.dumps(record))
             with self.assertRaisesRegex(ValueError, "live-read"):
                 same_cut(incremental, full, 3)
+
+    def test_sparse_incremental_accounts_for_skips_in_the_selected_units(self):
+        with tempfile.TemporaryDirectory() as temp:
+            directory = self.make_image(Path(temp), "sparse")
+            path = directory / "memory-image.json"
+            record = json.loads(path.read_text())
+            ram = b"a" * 4096 + bytes(4096)
+            (directory / "memory.ram").write_bytes(ram)
+            changes = directory / "memory.changes"
+            changes.write_bytes(changes.read_bytes()[:-32] + hashlib.sha256(ram).digest())
+            record["changes"]["sha256"] = digest(changes)
+            record["stats"]["known_zero_bytes_skipped"] = 4096
+            path.write_text(json.dumps(record))
+            self.assertEqual(image_record(directory, "incremental", 3), record)
+            for skipped in (4095, 4097, 8192):
+                record["stats"]["known_zero_bytes_skipped"] = skipped
+                path.write_text(json.dumps(record))
+                with self.assertRaisesRegex(ValueError, "live-read"):
+                    image_record(directory, "incremental", 3)
 
     def test_same_bytes_wrong_baseline_cut_or_attempt_is_not_evidence(self):
         with tempfile.TemporaryDirectory() as temp:
