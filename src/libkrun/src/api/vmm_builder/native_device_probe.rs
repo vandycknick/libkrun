@@ -1332,6 +1332,8 @@ fn cold(arguments: &BTreeMap<String, String>, resources: Vec<Resource>) -> Resul
     .map_err(|error| error.to_string())?;
     let mut builder = VmmBuilder::new();
     builder
+        .invariant_tsc(true)
+        .map_err(|error| error.to_string())?
         .vcpus(if arguments.contains_key("witness") {
             4
         } else {

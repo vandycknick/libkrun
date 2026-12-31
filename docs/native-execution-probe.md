@@ -741,8 +741,8 @@ no allocation counter substitutes for queue progress or successful host discard.
 
 `/dev/hwrng` multiplexes the kernel's selected provider; its pathname and growing
 read counter do not prove `rng0` queue progress. The controlled guest cycles every
-advertised `virtio_rng.N` provider, bounded by the eleven actual RNG attachments
-(`rng0` and ten IRQ-line padding devices). It verifies the exact selected name
+advertised `virtio_rng.N` provider, bounded by the nineteen actual RNG attachments
+(`rng0` and eighteen IRQ-line padding devices). It verifies the exact selected name
 before and after each complete 4096-byte read, handles short reads and EINTR, and
 keeps selection stable across that read. This exceeds the actual kernel's small
 shared hwrng and per-virtio caches; changing selection alone does not clear the
