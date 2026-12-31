@@ -44,6 +44,22 @@ impl IrqChipDevice {
         self.inner.clear_irq(irq_line)
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn capture_kvm_state(
+        &self,
+        mpidrs: &[u64],
+    ) -> Result<crate::legacy::kvm_state::GicState, String> {
+        self.inner.capture_kvm_state(mpidrs)
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    pub fn install_kvm_state(
+        &self,
+        state: &crate::legacy::kvm_state::GicState,
+    ) -> Result<(), String> {
+        self.inner.install_kvm_state(state)
+    }
+
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     pub fn capture_hvf_state(&self) -> Result<hvf::state::GicState, String> {
         self.inner.capture_hvf_state()
@@ -152,6 +168,17 @@ pub trait IrqChipT: BusDevice {
 pub trait IrqChipT: BusDevice + GICDevice {
     fn execution_state_supported(&self) -> bool {
         false
+    }
+    #[cfg(target_os = "linux")]
+    fn capture_kvm_state(
+        &self,
+        _mpidrs: &[u64],
+    ) -> Result<crate::legacy::kvm_state::GicState, String> {
+        Err("KVM GICv3 state provider unavailable".into())
+    }
+    #[cfg(target_os = "linux")]
+    fn install_kvm_state(&self, _state: &crate::legacy::kvm_state::GicState) -> Result<(), String> {
+        Err("KVM GICv3 state provider unavailable".into())
     }
     #[cfg(target_os = "macos")]
     fn capture_hvf_state(&self) -> Result<hvf::state::GicState, String> {

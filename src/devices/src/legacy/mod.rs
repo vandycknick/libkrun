@@ -22,6 +22,7 @@ mod ioapic_kvm;
 #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
 mod ioapic_whp;
 mod irqchip;
+pub mod kvm_state;
 #[cfg(all(target_os = "linux", target_arch = "riscv64"))]
 mod kvmaia;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
