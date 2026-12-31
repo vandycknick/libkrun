@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use super::super::{FC_EXIT_CODE_GENERIC_ERROR, FC_EXIT_CODE_OK};
 use crate::vmm::vmm_config::machine_config::CpuFeaturesTemplate;
+use crate::vmm::{FC_EXIT_CODE_GENERIC_ERROR, FC_EXIT_CODE_OK};
 
 use arch::ArchMemoryInfo;
 use crossbeam_channel::{Receiver, Sender, after, select, unbounded};
@@ -161,6 +161,10 @@ pub struct Vm {
 }
 
 impl Vm {
+    pub fn framework(&self) -> Arc<hvf::framework::HvfFramework> {
+        self.hvf_vm.framework()
+    }
+
     /// Constructs a new `Vm` using the given `Kvm` instance.
     pub fn new(arch_mem_info: &mut ArchMemoryInfo, nested_enabled: bool) -> Result<Self> {
         let hvf_vm = HvfVm::new(arch_mem_info, nested_enabled).map_err(Error::VmSetup)?;
@@ -319,6 +323,7 @@ pub struct Vcpu {
     response_sender: Sender<VcpuResponse>,
 
     vcpu_list: Arc<VcpuList>,
+    reclaim_state: Arc<hvf::reclaim::ReclaimState>,
     nested_enabled: bool,
 }
 
@@ -414,6 +419,7 @@ impl Vcpu {
             response_receiver: Some(response_receiver),
             response_sender,
             vcpu_list,
+            reclaim_state: Arc::new(hvf::reclaim::ReclaimState::new()),
             nested_enabled,
         })
     }
@@ -481,12 +487,13 @@ impl Vcpu {
     fn run_emulation(&mut self, hvf_vcpu: &mut HvfVcpu) -> Result<VcpuEmulation> {
         let vcpuid = hvf_vcpu.id();
 
-        match hvf_vcpu.run(self.vcpu_list.clone()) {
+        match hvf_vcpu.run(self.vcpu_list.clone(), &self.reclaim_state) {
             Ok(exit) => match exit {
                 VcpuExit::Breakpoint => {
                     debug!("vCPU {vcpuid} breakpoint");
                     Ok(VcpuEmulation::Interrupted)
                 }
+                VcpuExit::MemoryRetry => Ok(VcpuEmulation::Handled),
                 VcpuExit::Canceled => {
                     debug!("vCPU {vcpuid} canceled");
                     Ok(VcpuEmulation::Handled)
@@ -567,14 +574,20 @@ impl Vcpu {
             HvfVcpu::new(self.mpidr, self.nested_enabled).expect("Can't create HVF vCPU");
         let hvf_vcpuid = hvf_vcpu.id();
 
+        let (wfe_sender, wfe_receiver) = unbounded();
+        if let Err(error) = self
+            .vcpu_list
+            .register_owner(self.id, hvf_vcpuid, wfe_sender)
+        {
+            error!("Cannot register vCPU {}: {error}", self.id);
+            return;
+        }
+
         // Report the HVF-assigned vCPU id (creation order is not deterministic)
         // so the coordinator can break this vCPU out of HVF to pause it.
         init_tls_sender
             .send(hvf_vcpuid)
             .expect("Cannot notify vcpu TLS initialization.");
-
-        let (wfe_sender, wfe_receiver) = unbounded();
-        self.vcpu_list.register(hvf_vcpuid, wfe_sender);
 
         let entry_addr = if let Some(boot_receiver) = &self.boot_receiver {
             boot_receiver.recv().unwrap()
@@ -583,7 +596,8 @@ impl Vcpu {
         };
 
         hvf_vcpu
-            .set_initial_state(self.ipa_size, entry_addr, self.fdt_addr)
+            .set_ipa_size(self.ipa_size)
+            .and_then(|()| hvf_vcpu.set_initial_state(entry_addr, self.fdt_addr))
             .unwrap_or_else(|_| panic!("Can't set HVF vCPU {hvf_vcpuid} initial state"));
 
         loop {
@@ -671,7 +685,7 @@ impl Vcpu {
             match self.event_receiver.recv() {
                 Ok(VcpuEvent::Resume(paused_ticks)) => {
                     hvf_vcpu
-                        .advance_vtimer_offset(paused_ticks)
+                        .set_vtimer_offset(hvf_vcpu.vtimer_offset().wrapping_add(paused_ticks))
                         .unwrap_or_else(|e| {
                             panic!("vCPU {} vtimer advance failed: {e:?}", self.id)
                         });

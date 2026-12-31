@@ -18,6 +18,7 @@ impl RamPermissions {
     pub const READ: u8 = 0b001;
     pub const WRITE: u8 = 0b010;
     pub const EXECUTE: u8 = 0b100;
+    pub const READ_EXECUTE: Self = Self(Self::READ | Self::EXECUTE);
     pub const READ_WRITE_EXECUTE: Self = Self(0b111);
 
     pub const fn bits(self) -> u8 {
