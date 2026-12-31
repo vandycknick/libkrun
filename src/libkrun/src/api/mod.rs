@@ -9,6 +9,13 @@ pub(crate) mod device_builders;
 pub(crate) mod error;
 #[cfg(any(feature = "ffi", feature = "logging"))]
 pub(crate) mod logging;
+#[cfg(all(
+    feature = "native-control-probe",
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(feature = "tee")
+))]
+pub mod native_control_probe;
 pub(crate) mod payload;
 pub(crate) mod vmm_builder;
 

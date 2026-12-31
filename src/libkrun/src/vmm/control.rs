@@ -424,6 +424,22 @@ impl CpuController {
         })
     }
 
+    #[cfg(all(
+        feature = "native-control-probe",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    pub(crate) fn all_refused_release(&self) -> bool {
+        self.batches.last().is_some_and(|batch| {
+            batch.command.kind == CpuCommandKind::Release
+                && batch.slots.len() == self.count
+                && batch
+                    .slots
+                    .iter()
+                    .all(|slot| slot.accepted && matches!(slot.acknowledgement, Some(Err(_))))
+        })
+    }
+
     pub fn begin(
         &mut self,
         request: RequestId,
