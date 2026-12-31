@@ -796,14 +796,28 @@ fn set_console(cmdline: &mut Cmdline, console: &str) -> Result<(), StartMicrovmE
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ControlMode {
+    Queued,
+    #[cfg(all(unix, not(feature = "tee")))]
+    Managed,
+}
+
+pub(crate) enum StartedVm {
+    Queued(Arc<Mutex<Vmm>>),
+    #[cfg(all(unix, not(feature = "tee")))]
+    Managed(Arc<Mutex<crate::vmm::managed::ManagedVmm>>),
+}
+
 /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
-pub fn build_microvm(
+pub(crate) fn build_microvm(
     vm_resources: &super::resources::VmResources,
     event_manager: &mut EventManager,
     _shutdown_efd: Option<EventFd>,
     _sender: Sender<WorkerMessage>,
     device_manager: Box<dyn crate::api::device_builders::DeviceManager<'_> + '_>,
-) -> std::result::Result<Arc<Mutex<Vmm>>, StartMicrovmError> {
+    mode: ControlMode,
+) -> std::result::Result<StartedVm, StartMicrovmError> {
     let payload = choose_payload(vm_resources)?;
 
     #[cfg(all(
@@ -859,6 +873,26 @@ pub fn build_microvm(
     #[cfg(not(any(feature = "gpu", feature = "vhost-user")))]
     let gpu_shm_size: Option<usize> = None;
     let use_vhost_user = requirements.iter().any(|r| r.process_shareable_memory);
+    #[cfg(unix)]
+    if requirements.iter().any(|r| match mode {
+        ControlMode::Queued => r.managed_only,
+        #[cfg(not(feature = "tee"))]
+        ControlMode::Managed => {
+            r.untracked_only
+                || r.process_shareable_memory
+                || r.shm_size.is_some()
+                || gpu_shm_size.is_some()
+        }
+    }) {
+        return Err(StartMicrovmError::AttachDevice(
+            crate::api::ConfigurationError::invalid_arg(
+                "devices",
+                "incompatible device or shared mapping for the selected VM control mode",
+            ),
+        ));
+    }
+    #[cfg(windows)]
+    let _ = mode;
     #[cfg(target_os = "macos")]
     let ram_in_blocks = requirements.iter().any(|r| r.replaces_guest_ram);
 
@@ -962,13 +996,43 @@ pub fn build_microvm(
     let hypervisor_memory = shm_manager
         .hypervisor_memory(&guest_memory)
         .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?;
+    #[cfg(all(unix, not(feature = "tee")))]
+    let managed_memory = if mode == ControlMode::Managed {
+        let granule = crate::vmm::execution::native_page_granule().map_err(|error| {
+            StartMicrovmError::Internal(Error::Control(
+                crate::vmm::control::ControlFailure::Participant(error.to_string()),
+            ))
+        })?;
+        let (memory_domain, construction, memory_control) =
+            arch::guest_memory::MemoryDomain::construct(
+                guest_memory.clone(),
+                granule,
+                arch::guest_memory::BackingKind::Boot,
+            )
+            .map_err(Error::Memory)
+            .map_err(StartMicrovmError::Internal)?;
+        let memory = crate::vmm::memory::MemoryCoordinator::new(memory_control, construction);
+
+        Some((memory_domain, memory))
+    } else {
+        None
+    };
+
     #[cfg(all(not(feature = "tee"), not(target_os = "windows")))]
     #[allow(unused_mut)]
     let mut vm = setup_vm(
         &hypervisor_memory,
         &mut arch_memory_info,
         vm_resources.nested_enabled,
+        #[cfg(target_os = "macos")]
+        mode,
     )?;
+    #[cfg(all(unix, not(feature = "tee")))]
+    if let Some((domain, _)) = &managed_memory {
+        vm.bind_memory_domain(domain.clone())
+            .map_err(Error::DirtyMemory)
+            .map_err(StartMicrovmError::Internal)?;
+    }
     #[cfg(all(not(feature = "tee"), target_os = "windows"))]
     #[allow(unused_mut)]
     let mut vm = setup_vm(
@@ -1364,11 +1428,12 @@ pub fn build_microvm(
             // GICv3. To relieve the users from having to configure the gic version manually,
             // try first to instantiate a GICv3, and fall back to a GICv2 if it fails.
             let vcpu_count = vm_resources.vm_config().vcpu_count.unwrap() as u64;
-            let gic = match KvmGicV3::new(vm.fd(), vcpu_count) {
+            let domain = managed_memory.as_ref().map(|(domain, _)| domain.clone());
+            let gic = match KvmGicV3::with_domain(vm.fd(), vcpu_count, domain.clone()) {
                 Ok(gicv3) => IrqChipDevice::new(Box::new(gicv3)),
                 Err(_) => {
                     warn!("KVM GICv3 creation failed, falling back to KVM GICv2");
-                    IrqChipDevice::new(Box::new(KvmGicV2::new(vm.fd(), vcpu_count)))
+                    IrqChipDevice::new(Box::new(KvmGicV2::with_domain(vm.fd(), vcpu_count, domain)))
                 }
             };
             Arc::new(Mutex::new(gic))
@@ -1389,10 +1454,22 @@ pub fn build_microvm(
         intc = {
             // If the system supports the in-kernel GIC, use it. Otherwise, fall back to the
             // userspace implementation.
-            let gic = match HvfGicV3::new(u64::from(vcpu_config.vcpu_count), vm.framework()) {
-                Ok(hvfgic) => IrqChipDevice::new(Box::new(hvfgic)),
-                Err(_) => IrqChipDevice::new(Box::new(GicV3::new(vcpu_list.clone()))),
+            use crate::api::capabilities::HvfGicModel;
+            let vcpu_count = u64::from(vcpu_config.vcpu_count);
+            let (gic, model) = match HvfGicV3::new(vcpu_count, vm.framework()) {
+                Ok(hvfgic) => (
+                    IrqChipDevice::new(Box::new(hvfgic)),
+                    HvfGicModel::NativeGicV3,
+                ),
+                Err(error) => {
+                    log::debug!("HVF native GIC unavailable, selecting userspace GIC: {error}");
+                    (
+                        IrqChipDevice::new(Box::new(GicV3::new(vcpu_list.clone()))),
+                        HvfGicModel::UserspaceGicV3,
+                    )
+                }
             };
+            vm.record_gic_model(model);
             Arc::new(Mutex::new(gic))
         };
 
@@ -1450,9 +1527,22 @@ pub fn build_microvm(
         .map_err(Error::EventFd)
         .map_err(StartMicrovmError::Internal)?;
 
+    let untracked = || {
+        devices::virtio::RuntimeGuestMemory::untracked(guest_memory.clone())
+            .map_err(|e| StartMicrovmError::GuestMemoryMmap(e.to_string()))
+    };
+    #[cfg(all(unix, not(feature = "tee")))]
+    let runtime_memory = match &managed_memory {
+        Some((domain, _)) => devices::virtio::RuntimeGuestMemory::new(domain.clone()),
+        None => untracked()?,
+    };
+    #[cfg(any(windows, feature = "tee"))]
+    let runtime_memory = untracked()?;
+
     let mut vmm = Vmm {
-        runtime_memory: devices::virtio::RuntimeGuestMemory::untracked(guest_memory.clone())
-            .map_err(|e| StartMicrovmError::GuestMemoryMmap(e.to_string()))?,
+        #[cfg(all(unix, not(feature = "tee")))]
+        bindings: managed_memory.as_ref().map(|_| Default::default()),
+        runtime_memory,
         guest_memory,
         shm_manager,
         arch_memory_info,
@@ -1658,6 +1748,84 @@ pub fn build_microvm(
         println!("Starting TEE/microVM.");
     }
 
+    #[cfg(all(unix, not(feature = "tee")))]
+    if let Some((memory_domain, memory)) = managed_memory {
+        let bindings = vmm.bindings.take().ok_or({
+            StartMicrovmError::Internal(Error::Memory(arch::guest_memory::MemoryError::State))
+        })?;
+        let control =
+            crate::vmm::control::ControlOwner::new(crate::vmm::control::BarrierGeneration(0))
+                .map_err(Error::EventFd)
+                .map_err(StartMicrovmError::Internal)?;
+        let mut vmm = crate::vmm::managed::ManagedVmm {
+            core: vmm,
+            memory_domain,
+            memory,
+            control,
+            balloon_bindings: bindings.balloons,
+            generation_binding: bindings.generation,
+            reclaim_observer: None,
+            execution: Default::default(),
+            execution_controller: intc,
+        };
+        vmm.finalize_source_memory(!vm_resources.nested_enabled)
+            .map_err(StartMicrovmError::Internal)?;
+        #[cfg(target_os = "macos")]
+        let host_reclaim = !vmm.balloon_bindings.is_empty();
+        #[cfg(target_os = "macos")]
+        vmm.core
+            .vm
+            .configure_reclaim(&vmm.core.arch_memory_info, host_reclaim)
+            .map_err(Error::Vm)
+            .map_err(StartMicrovmError::Internal)?;
+        let observer = devices::virtio::native_balloon::ReclaimObserver::for_domain(
+            &vmm.memory_domain,
+            #[cfg(target_os = "macos")]
+            vmm.core.vm.reclaim_state(),
+        );
+        let policy = if vmm.memory_domain.tracking_mode()
+            == Some(arch::guest_memory::TrackingMode::Capture)
+        {
+            devices::virtio::native_balloon::BalloonMemoryPolicy::TrackedCapture
+        } else {
+            devices::virtio::native_balloon::BalloonMemoryPolicy::Untracked
+        };
+        for binding in &vmm.balloon_bindings {
+            binding
+                .finalize(
+                    policy,
+                    observer.clone(),
+                    &vmm.memory_domain,
+                    #[cfg(target_os = "macos")]
+                    vmm.core.vm.reclaim_state(),
+                    #[cfg(target_os = "macos")]
+                    vmm.core.vm.host_memory_remapper(),
+                )
+                .map_err(|error| {
+                    StartMicrovmError::AttachDevice(crate::api::ConfigurationError::Internal(
+                        error.into(),
+                    ))
+                })?;
+        }
+        vmm.reclaim_observer = Some(observer);
+
+        vmm.start_vcpus(vcpus)
+            .map_err(StartMicrovmError::Internal)?;
+        let vm = Arc::new(Mutex::new(vmm));
+        event_manager
+            .add_subscriber(vm.clone())
+            .map_err(StartMicrovmError::RegisterEvent)?;
+        vm.lock()
+            .map_err(|_| {
+                StartMicrovmError::Internal(Error::Control(
+                    crate::vmm::control::ControlFailure::OwnerUnavailable,
+                ))
+            })?
+            .register_control_roles(event_manager)
+            .map_err(StartMicrovmError::RegisterEvent)?;
+        return Ok(StartedVm::Managed(vm));
+    }
+
     vmm.start_vcpus(vcpus)
         .map_err(StartMicrovmError::Internal)?;
 
@@ -1669,7 +1837,7 @@ pub fn build_microvm(
         .add_subscriber(vmm.clone())
         .map_err(StartMicrovmError::RegisterEvent)?;
 
-    Ok(vmm)
+    Ok(StartedVm::Queued(vmm))
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -2473,13 +2641,20 @@ pub(crate) fn setup_vm(
     guest_memory: &GuestMemoryMmap,
     arch_mem_info: &mut ArchMemoryInfo,
     nested_enabled: bool,
+    mode: ControlMode,
 ) -> std::result::Result<Vm, StartMicrovmError> {
     let mut vm = Vm::new(arch_mem_info, nested_enabled)
         .map_err(Error::Vm)
         .map_err(StartMicrovmError::Internal)?;
-    vm.memory_init(guest_memory)
-        .map_err(Error::Vm)
-        .map_err(StartMicrovmError::Internal)?;
+    match mode {
+        ControlMode::Queued => vm.memory_init(guest_memory),
+        ControlMode::Managed => {
+            crate::vmm::vstate::build_reclaim_layout(guest_memory, arch_mem_info)
+                .and_then(|layout| vm.memory_init_managed(guest_memory, layout))
+        }
+    }
+    .map_err(Error::Vm)
+    .map_err(StartMicrovmError::Internal)?;
     Ok(vm)
 }
 

@@ -182,6 +182,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Vmm {
     // Guest VM core resources.
     pub(crate) guest_memory: GuestMemoryMmap,
+    #[cfg(all(unix, not(feature = "tee")))]
+    pub(crate) bindings: Option<crate::api::device_builders::ManagedBindings>,
     pub(crate) runtime_memory: devices::virtio::RuntimeGuestMemory,
     pub(crate) arch_memory_info: ArchMemoryInfo,
 

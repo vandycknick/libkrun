@@ -73,6 +73,11 @@ fn os_error<E: std::fmt::Display>(action: &'static str) -> impl FnOnce(E) -> Con
 #[derive(Default)]
 #[non_exhaustive]
 pub struct DeviceRequirements {
+    /// Requires owned VM control and a finalized memory policy.
+    #[cfg(unix)]
+    pub(crate) managed_only: bool,
+    #[cfg(unix)]
+    pub(crate) untracked_only: bool,
     pub fs_tag: Option<String>,
     /// Size of shared memory (DAX) window needed, if any.
     pub shm_size: Option<usize>,
@@ -1688,6 +1693,8 @@ impl<'vmm> AttachDevice<'vmm> for BalloonDevice {
     #[cfg_attr(feature = "ffi", ffier(skip))]
     fn requirements(&self) -> DeviceRequirements {
         DeviceRequirements {
+            #[cfg(unix)]
+            untracked_only: true,
             #[cfg(target_os = "macos")]
             replaces_guest_ram: self.inner.lock().unwrap().free_page_reporting_mode()
                 == FreePageReportingMode::Replace,
@@ -2003,6 +2010,8 @@ impl<'vmm> AttachDevice<'vmm> for VsockDevice {
 pub struct BlockDevice {
     id: String,
     disk_image_path: PathBuf,
+    #[cfg(unix)]
+    disk_tracking_seed: Option<devices::virtio::block::DiskTrackingSeed>,
     format: DiskFormat,
     is_read_only: bool,
     direct_io: bool,
@@ -2026,6 +2035,8 @@ impl BlockDevice {
         Ok(Self {
             id: id.to_string(),
             disk_image_path: disk_image_path.to_path_buf(),
+            #[cfg(unix)]
+            disk_tracking_seed: None,
             format,
             is_read_only: false,
             direct_io: false,
@@ -2071,6 +2082,15 @@ impl BlockDevice {
     }
 }
 
+#[cfg(all(unix, feature = "blk"))]
+impl BlockDevice {
+    /// Adopt a local baseline binding during construction, before registration
+    /// can expose a queue. Omission explicitly leaves baseline validity unknown.
+    pub fn set_disk_tracking_seed(&mut self, seed: devices::virtio::block::DiskTrackingSeed) {
+        self.disk_tracking_seed = Some(seed);
+    }
+}
+
 #[cfg(feature = "blk")]
 impl sealed::Device for BlockDevice {}
 
@@ -2097,6 +2117,17 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
             self.read_pool_size,
         )
         .map_err(os_error("create the block device"))?;
+
+        #[cfg(unix)]
+        let block = if let Some(seed) = self.disk_tracking_seed {
+            let mut block = block;
+            block
+                .set_disk_tracking_seed(seed)
+                .map_err(os_error("seed block tracking"))?;
+            block
+        } else {
+            block
+        };
 
         let id = block.id().clone();
         let inner = Arc::new(Mutex::new(block));
@@ -2299,6 +2330,23 @@ impl NetDevice {
             devices::virtio::Net::new(id.to_string(), backend, mac, features).map_err(|e| {
                 ConfigurationError::Internal(format!("cannot create the net device: {e:?}").into())
             })?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(net)),
+        })
+    }
+}
+
+#[cfg(all(unix, feature = "net"))]
+impl NetDevice {
+    /// Adopt a connected datagram endpoint with an activation ingress fence.
+    pub fn new_managed_unixgram_fd(
+        id: &str,
+        fd: OwnedFd,
+        mac: [u8; 6],
+        features: u32,
+    ) -> Result<Self, ConfigurationError> {
+        let net = devices::virtio::Net::new_managed(id.to_owned(), fd, mac, features)
+            .map_err(|error| ConfigurationError::Internal(format!("net: {error:?}").into()))?;
         Ok(Self {
             inner: Arc::new(Mutex::new(net)),
         })
@@ -2882,6 +2930,128 @@ fn resolve_parent_dirs<'vmm, 'b>(
         }
     }
     Ok(current)
+}
+
+#[cfg(all(unix, not(feature = "tee")))]
+#[derive(Default)]
+pub(crate) struct ManagedBindings {
+    pub(crate) generation: Option<GenerationBinding>,
+    pub(crate) balloons: Vec<BalloonBinding>,
+}
+
+/// Balloon with dirty accounting and native host reclaim.
+#[cfg(all(unix, not(feature = "tee")))]
+pub struct ManagedBalloonDevice {
+    inner: Arc<Mutex<devices::virtio::native_balloon::Balloon>>,
+}
+#[cfg(all(unix, not(feature = "tee")))]
+impl ManagedBalloonDevice {
+    pub fn new() -> Result<Self, ConfigurationError> {
+        let balloon = devices::virtio::native_balloon::Balloon::new()
+            .map_err(|e| ConfigurationError::Internal(format!("balloon: {e:?}").into()))?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(balloon)),
+        })
+    }
+}
+#[cfg(all(unix, not(feature = "tee")))]
+impl sealed::Device for ManagedBalloonDevice {}
+#[cfg(all(unix, not(feature = "tee")))]
+impl<'a> AttachDevice<'a> for ManagedBalloonDevice {
+    fn requirements(&self) -> DeviceRequirements {
+        DeviceRequirements {
+            managed_only: true,
+            ..Default::default()
+        }
+    }
+    fn attach(self: Box<Self>, ctx: &mut AttachContext<'_, 'a>) -> Result<(), ConfigurationError> {
+        #[cfg(target_os = "macos")]
+        {
+            let failure_event = ctx.vmm.exit_evt.try_clone().map_err(|error| {
+                ConfigurationError::Internal(format!("balloon exit event: {error}").into())
+            })?;
+            let mut balloon = self
+                .inner
+                .lock()
+                .map_err(|_| ConfigurationError::Internal("balloon lock poisoned".into()))?;
+            balloon.set_failure_signal(failure_event, ctx.exit_code().clone());
+        }
+        ctx.subscribe_events(self.inner.clone())?;
+
+        ctx.register_named("balloon".into(), self.inner.clone())?;
+        ctx.vmm
+            .bindings
+            .as_mut()
+            .ok_or_else(|| ConfigurationError::invalid_arg("balloon", "requires managed control"))?
+            .balloons
+            .push(BalloonBinding::new(self.inner));
+        Ok(())
+    }
+}
+/// The config-only generation device. It has no backend worker or host DMA path.
+#[cfg(all(unix, not(feature = "tee")))]
+pub struct GenerationDevice {
+    inner: Arc<Mutex<devices::virtio::generation::Generation>>,
+}
+
+#[cfg(all(unix, not(feature = "tee")))]
+impl GenerationDevice {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(devices::virtio::generation::Generation::new())),
+        }
+    }
+}
+
+#[cfg(all(unix, not(feature = "tee")))]
+impl Default for GenerationDevice {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(all(unix, not(feature = "tee")))]
+impl sealed::Device for GenerationDevice {}
+#[cfg(all(unix, not(feature = "tee")))]
+impl<'a> AttachDevice<'a> for GenerationDevice {
+    fn requirements(&self) -> DeviceRequirements {
+        DeviceRequirements {
+            managed_only: true,
+            ..Default::default()
+        }
+    }
+    fn attach(self: Box<Self>, ctx: &mut AttachContext<'_, 'a>) -> Result<(), ConfigurationError> {
+        use devices::virtio::generation::{DEVICE_ID, DEVICE_TYPE};
+        if ctx
+            .vmm
+            .bindings
+            .as_ref()
+            .is_none_or(|b| b.generation.is_some())
+            || ctx
+                .vmm
+                .mmio_device_manager
+                .quiescence
+                .has_attachment_conflict(DEVICE_TYPE, DEVICE_ID)
+        {
+            return Err(ConfigurationError::invalid_arg(
+                "generation",
+                "requires a unique managed attachment",
+            ));
+        }
+        let binding = GenerationBinding::new(self.inner.clone());
+        ctx.register_named(DEVICE_ID.into(), self.inner)?;
+        binding
+            .bind(ctx.vmm)
+            .map_err(|e| ConfigurationError::Internal(e.into()))?;
+        ctx.vmm
+            .bindings
+            .as_mut()
+            .ok_or_else(|| {
+                ConfigurationError::invalid_arg("generation", "requires managed control")
+            })?
+            .generation = Some(binding);
+        Ok(())
+    }
 }
 
 #[cfg(all(unix, not(feature = "tee")))]
