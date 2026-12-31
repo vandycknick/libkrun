@@ -28,7 +28,7 @@ use crate::vmm::builder::attach_pci_device;
 use crate::vmm::builder::{attach_mmio_device, setup_terminal_raw_mode};
 #[cfg(any(feature = "gpu", feature = "vhost-user"))]
 use devices::display::MAX_DISPLAYS;
-#[cfg(any(feature = "gpu", all(feature = "vhost-user", target_os = "linux")))]
+#[cfg(feature = "gpu")]
 use devices::display::NoopDisplayBackend;
 use devices::legacy::IrqChip;
 #[cfg(all(feature = "gpu", target_os = "linux"))]
@@ -73,6 +73,11 @@ fn os_error<E: std::fmt::Display>(action: &'static str) -> impl FnOnce(E) -> Con
 #[derive(Default)]
 #[non_exhaustive]
 pub struct DeviceRequirements {
+    /// Requires owned VM control and a finalized memory policy.
+    #[cfg(unix)]
+    pub(crate) managed_only: bool,
+    #[cfg(all(unix, not(feature = "tee")))]
+    pub(crate) untracked_only: bool,
     pub fs_tag: Option<String>,
     /// Size of shared memory (DAX) window needed, if any.
     pub shm_size: Option<usize>,
@@ -208,6 +213,41 @@ impl<'ctx, 'vmm> AttachContext<'ctx, 'vmm> {
         device: Arc<Mutex<dyn VirtioDevice>>,
     ) -> Result<(), ConfigurationError> {
         (self.register_fn)(self.vmm, id, self.intc.clone(), device)
+    }
+
+    #[cfg(all(unix, not(feature = "tee")))]
+    pub(crate) fn retain_balloon_binding(
+        &mut self,
+        binding: BalloonBinding,
+    ) -> Result<(), ConfigurationError> {
+        self.vmm
+            .bindings
+            .as_mut()
+            .ok_or_else(|| ConfigurationError::invalid_arg("balloon", "requires managed control"))?
+            .balloons
+            .push(binding);
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(feature = "tee")))]
+    pub(crate) fn retain_generation_binding(
+        &mut self,
+        binding: GenerationBinding,
+    ) -> Result<(), ConfigurationError> {
+        binding
+            .bind(self.vmm)
+            .map_err(|e| ConfigurationError::Internal(e.into()))?;
+        let bindings = self.vmm.bindings.as_mut().ok_or_else(|| {
+            ConfigurationError::invalid_arg("generation", "requires managed control")
+        })?;
+        if bindings.generation.is_some() {
+            return Err(ConfigurationError::invalid_arg(
+                "generation",
+                "duplicate generation binding",
+            ));
+        }
+        bindings.generation = Some(binding);
+        Ok(())
     }
 
     /// Subscribe a device to the event loop for epoll-based I/O.
@@ -1688,6 +1728,8 @@ impl<'vmm> AttachDevice<'vmm> for BalloonDevice {
     #[cfg_attr(feature = "ffi", ffier(skip))]
     fn requirements(&self) -> DeviceRequirements {
         DeviceRequirements {
+            #[cfg(unix)]
+            untracked_only: true,
             #[cfg(target_os = "macos")]
             replaces_guest_ram: self.inner.lock().unwrap().free_page_reporting_mode()
                 == FreePageReportingMode::Replace,
@@ -2003,6 +2045,8 @@ impl<'vmm> AttachDevice<'vmm> for VsockDevice {
 pub struct BlockDevice {
     id: String,
     disk_image_path: PathBuf,
+    #[cfg(unix)]
+    disk_tracking_seed: Option<devices::virtio::block::DiskTrackingSeed>,
     format: DiskFormat,
     is_read_only: bool,
     direct_io: bool,
@@ -2026,6 +2070,8 @@ impl BlockDevice {
         Ok(Self {
             id: id.to_string(),
             disk_image_path: disk_image_path.to_path_buf(),
+            #[cfg(unix)]
+            disk_tracking_seed: None,
             format,
             is_read_only: false,
             direct_io: false,
@@ -2071,6 +2117,15 @@ impl BlockDevice {
     }
 }
 
+#[cfg(all(unix, feature = "blk"))]
+impl BlockDevice {
+    /// Adopt a local baseline binding during construction, before registration
+    /// can expose a queue. Omission explicitly leaves baseline validity unknown.
+    pub fn set_disk_tracking_seed(&mut self, seed: devices::virtio::block::DiskTrackingSeed) {
+        self.disk_tracking_seed = Some(seed);
+    }
+}
+
 #[cfg(feature = "blk")]
 impl sealed::Device for BlockDevice {}
 
@@ -2097,6 +2152,17 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
             self.read_pool_size,
         )
         .map_err(os_error("create the block device"))?;
+
+        #[cfg(unix)]
+        let block = if let Some(seed) = self.disk_tracking_seed {
+            let mut block = block;
+            block
+                .set_disk_tracking_seed(seed)
+                .map_err(os_error("seed block tracking"))?;
+            block
+        } else {
+            block
+        };
 
         let id = block.id().clone();
         let inner = Arc::new(Mutex::new(block));
@@ -2299,6 +2365,23 @@ impl NetDevice {
             devices::virtio::Net::new(id.to_string(), backend, mac, features).map_err(|e| {
                 ConfigurationError::Internal(format!("cannot create the net device: {e:?}").into())
             })?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(net)),
+        })
+    }
+}
+
+#[cfg(all(unix, feature = "net"))]
+impl NetDevice {
+    /// Adopt a connected datagram endpoint with an activation ingress fence.
+    pub fn new_managed_unixgram_fd(
+        id: &str,
+        fd: OwnedFd,
+        mac: [u8; 6],
+        features: u32,
+    ) -> Result<Self, ConfigurationError> {
+        let net = devices::virtio::Net::new_managed(id.to_owned(), fd, mac, features)
+            .map_err(|error| ConfigurationError::Internal(format!("net: {error:?}").into()))?;
         Ok(Self {
             inner: Arc::new(Mutex::new(net)),
         })
@@ -2885,6 +2968,112 @@ fn resolve_parent_dirs<'vmm, 'b>(
 }
 
 #[cfg(all(unix, not(feature = "tee")))]
+#[derive(Default)]
+pub(crate) struct ManagedBindings {
+    pub(crate) generation: Option<GenerationBinding>,
+    pub(crate) balloons: Vec<BalloonBinding>,
+}
+
+/// Balloon with dirty accounting and native host reclaim.
+#[cfg(all(unix, not(feature = "tee")))]
+pub struct ManagedBalloonDevice {
+    inner: Arc<Mutex<devices::virtio::native_balloon::Balloon>>,
+}
+#[cfg(all(unix, not(feature = "tee")))]
+impl ManagedBalloonDevice {
+    pub fn new() -> Result<Self, ConfigurationError> {
+        let balloon = devices::virtio::native_balloon::Balloon::new()
+            .map_err(|e| ConfigurationError::Internal(format!("balloon: {e:?}").into()))?;
+        Ok(Self {
+            inner: Arc::new(Mutex::new(balloon)),
+        })
+    }
+}
+#[cfg(all(unix, not(feature = "tee")))]
+impl sealed::Device for ManagedBalloonDevice {}
+#[cfg(all(unix, not(feature = "tee")))]
+impl<'a> AttachDevice<'a> for ManagedBalloonDevice {
+    fn requirements(&self) -> DeviceRequirements {
+        DeviceRequirements {
+            managed_only: true,
+            ..Default::default()
+        }
+    }
+    fn attach(self: Box<Self>, ctx: &mut AttachContext<'_, 'a>) -> Result<(), ConfigurationError> {
+        #[cfg(target_os = "macos")]
+        {
+            let failure_event = ctx.vmm.exit_evt.try_clone().map_err(|error| {
+                ConfigurationError::Internal(format!("balloon exit event: {error}").into())
+            })?;
+            let mut balloon = self
+                .inner
+                .lock()
+                .map_err(|_| ConfigurationError::Internal("balloon lock poisoned".into()))?;
+            balloon.set_failure_signal(failure_event, ctx.exit_code().clone());
+        }
+        ctx.subscribe_events(self.inner.clone())?;
+
+        ctx.register_named("balloon".into(), self.inner.clone())?;
+        ctx.retain_balloon_binding(BalloonBinding::new(self.inner))
+    }
+}
+/// The config-only generation device. It has no backend worker or host DMA path.
+#[cfg(all(unix, not(feature = "tee")))]
+pub struct GenerationDevice {
+    inner: Arc<Mutex<devices::virtio::generation::Generation>>,
+}
+
+#[cfg(all(unix, not(feature = "tee")))]
+impl GenerationDevice {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(devices::virtio::generation::Generation::new())),
+        }
+    }
+}
+
+#[cfg(all(unix, not(feature = "tee")))]
+impl Default for GenerationDevice {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(all(unix, not(feature = "tee")))]
+impl sealed::Device for GenerationDevice {}
+#[cfg(all(unix, not(feature = "tee")))]
+impl<'a> AttachDevice<'a> for GenerationDevice {
+    fn requirements(&self) -> DeviceRequirements {
+        DeviceRequirements {
+            managed_only: true,
+            ..Default::default()
+        }
+    }
+    fn attach(self: Box<Self>, ctx: &mut AttachContext<'_, 'a>) -> Result<(), ConfigurationError> {
+        use devices::virtio::generation::{DEVICE_ID, DEVICE_TYPE};
+        if ctx
+            .vmm
+            .bindings
+            .as_ref()
+            .is_none_or(|b| b.generation.is_some())
+            || ctx
+                .vmm
+                .mmio_device_manager
+                .quiescence
+                .has_attachment_conflict(DEVICE_TYPE, DEVICE_ID)
+        {
+            return Err(ConfigurationError::invalid_arg(
+                "generation",
+                "requires a unique managed attachment",
+            ));
+        }
+        let binding = GenerationBinding::new(self.inner.clone());
+        ctx.register_named(DEVICE_ID.into(), self.inner)?;
+        ctx.retain_generation_binding(binding)
+    }
+}
+
+#[cfg(all(unix, not(feature = "tee")))]
 #[derive(Clone)]
 pub(crate) struct BalloonBinding {
     balloon: Arc<Mutex<devices::virtio::native_balloon::Balloon>>,
@@ -2958,10 +3147,12 @@ impl GenerationBinding {
         })
     }
 
+    #[cfg(not(feature = "tee"))]
     pub(crate) fn new(inner: Arc<Mutex<devices::virtio::generation::Generation>>) -> Self {
         Self { inner }
     }
 
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     pub(crate) fn matches(&self, resource: &Arc<Mutex<dyn VirtioDevice>>) -> bool {
         Arc::as_ptr(&self.inner) as *const () == Arc::as_ptr(resource) as *const ()
     }
@@ -2989,6 +3180,81 @@ impl GenerationBinding {
 #[cfg(test)]
 mod tests {
     use crate::api::device_builders::*;
+
+    #[cfg(all(unix, not(feature = "tee")))]
+    #[test]
+    fn balloon_automatically_requests_reporting_qualification() {
+        use devices::virtio::native_balloon::BalloonMemoryPolicy;
+        let balloon = ManagedBalloonDevice::new().unwrap();
+        let requirements = balloon.requirements();
+        assert!(requirements.managed_only);
+        assert!(!requirements.untracked_only);
+        #[cfg(target_os = "macos")]
+        assert!(!requirements.replaces_guest_ram);
+        let mut device = balloon.inner.lock().unwrap();
+        device
+            .finalize_memory_policy(BalloonMemoryPolicy::Untracked)
+            .unwrap();
+        assert_eq!(
+            device.avail_features() & (1 << 5) != 0,
+            cfg!(target_os = "linux")
+        );
+    }
+
+    #[cfg(all(unix, not(feature = "tee")))]
+    #[test]
+    fn late_balloon_binding_preserves_saved_offer_and_rejects_second_policy() {
+        use arch::guest_memory::{BackingKind, MemoryDomain};
+        use devices::virtio::native_balloon::{
+            Balloon, BalloonMemoryPolicy, ReclaimBacking, ReclaimObserver, ReclaimReason,
+        };
+        use vm_memory::{GuestAddress, GuestMemoryMmap};
+        let base = Balloon::new().unwrap().avail_features() & !(1 << 5);
+        for offer in [base, base | (1 << 5)] {
+            let balloon = Arc::new(Mutex::new(Balloon::new_restore_binding(offer).unwrap()));
+            let binding = BalloonBinding::new(balloon.clone());
+            let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+            let (domain, authority, mut control) =
+                MemoryDomain::construct(memory, 4096, BackingKind::RestoredPrivate).unwrap();
+            let epoch = authority.issue_epoch(1).unwrap();
+            control.finish_tracked(authority, epoch).unwrap();
+            #[cfg(target_os = "macos")]
+            let state = Arc::new(hvf::reclaim::ReclaimState::new());
+            let observer = ReclaimObserver::for_domain(
+                &domain,
+                #[cfg(target_os = "macos")]
+                state.clone(),
+            );
+            let finalize = |policy| {
+                binding.finalize(
+                    policy,
+                    observer.clone(),
+                    &domain,
+                    #[cfg(target_os = "macos")]
+                    state.clone(),
+                    #[cfg(target_os = "macos")]
+                    None,
+                )
+            };
+            finalize(BalloonMemoryPolicy::RestoredPrivate).unwrap();
+            let status = observer.status();
+            assert_eq!(status.backing, ReclaimBacking::RestoredPrivate);
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(status.reason, ReclaimReason::None);
+                assert!(status.requested && status.effective);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                assert_eq!(status.reason, ReclaimReason::RestoredPrivateMapping);
+                assert!(!status.requested && !status.effective);
+            }
+            assert_eq!(balloon.lock().unwrap().avail_features(), offer);
+            assert!(finalize(BalloonMemoryPolicy::Untracked).is_err());
+            assert_eq!(observer.status(), status);
+            assert_eq!(balloon.lock().unwrap().avail_features(), offer);
+        }
+    }
 
     #[test]
     fn rosetta_config_validates_all_owned_fields() {

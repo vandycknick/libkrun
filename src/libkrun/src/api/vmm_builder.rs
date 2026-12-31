@@ -265,7 +265,11 @@ impl<'vmm> VmmBuilder<'vmm> {
     }
 
     pub fn build(self) -> Result<Vmm<'vmm>, ConfigurationError> {
-        build_vm(self).inspect_err(|e| log::error!("{e}"))
+        match build_vm(self, ControlMode::Queued).inspect_err(|e| log::error!("{e}"))? {
+            Built::Queued(vm) => Ok(vm),
+            #[cfg(all(unix, not(feature = "tee")))]
+            Built::Managed(_) => Err(ConfigurationError::Internal("unexpected managed VM".into())),
+        }
     }
 }
 
@@ -577,7 +581,28 @@ fn configuration_error(e: crate::vmm::builder::StartMicrovmError) -> Configurati
     ConfigurationError::invalid_arg(argument, e.to_string())
 }
 
-fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> {
+use crate::vmm::builder::{ControlMode, StartedVm};
+enum Built<'a> {
+    Queued(Vmm<'a>),
+    #[cfg(all(unix, not(feature = "tee")))]
+    Managed(crate::api::managed::Vmm<'a>),
+}
+
+#[cfg(all(unix, not(feature = "tee")))]
+impl<'a> VmmBuilder<'a> {
+    /// Build a VM whose only control handle waits for complete machine barriers.
+    pub fn build_managed(self) -> Result<crate::api::managed::Vmm<'a>, ConfigurationError> {
+        match build_vm(self, ControlMode::Managed)? {
+            Built::Managed(vm) => Ok(vm),
+            Built::Queued(_) => Err(ConfigurationError::Internal("unexpected queued VM".into())),
+        }
+    }
+}
+
+fn build_vm(
+    builder_cfg: VmmBuilder<'_>,
+    mode: ControlMode,
+) -> Result<Built<'_>, ConfigurationError> {
     use super::payload::PayloadKind;
 
     let vcpus_count = builder_cfg
@@ -592,18 +617,30 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
 
     #[cfg(feature = "aws-nitro")]
     if let PayloadKind::Nitro(nitro_config) = payload.kind {
+        if mode != ControlMode::Queued {
+            return Err(ConfigurationError::invalid_arg(
+                "payload",
+                "managed control requires a local VM",
+            ));
+        }
         let enclave = nitro_config.into_enclave(vcpus_count, ram_mib as usize)?;
-        return Ok(Vmm {
+        return Ok(Built::Queued(Vmm {
             connection: ControlConnection::new(),
             inner: VmmInner::Nitro(enclave),
             _lifetime: PhantomData,
-        });
+        }));
     }
 
     let pci_enabled = builder_cfg
         .device_manager
         .as_ref()
         .is_some_and(|manager| manager.uses_pci());
+    if mode != ControlMode::Queued && (pci_enabled || builder_cfg.split_irqchip) {
+        return Err(ConfigurationError::invalid_arg(
+            "devices",
+            "managed control requires MMIO and the native interrupt controller",
+        ));
+    }
     if pci_enabled && !builder_cfg.acpi {
         return Err(ConfigurationError::conflicting(
             "devices",
@@ -722,14 +759,32 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
         #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
         shutdown_efd
             .as_ref()
-            .map(|efd| EventFd::try_clone(efd).expect("dup shutdown_efd")),
+            .map(EventFd::try_clone)
+            .transpose()
+            .map_err(|e| ConfigurationError::Internal(e.to_string().into()))?,
         #[cfg(not(all(target_arch = "aarch64", target_os = "macos")))]
         None,
         sender.clone(),
         device_manager,
+        mode,
     )
     .map_err(configuration_error)?;
 
+    #[cfg(any(windows, feature = "tee"))]
+    let StartedVm::Queued(inner) = inner;
+    #[cfg(all(unix, not(feature = "tee")))]
+    let inner = match inner {
+        StartedVm::Queued(vm) => vm,
+        StartedVm::Managed(vmm) => {
+            return Ok(Built::Managed(crate::api::managed::Vmm {
+                vmm,
+                event_manager,
+                #[cfg(target_os = "macos")]
+                shutdown_efd,
+                _lifetime: PhantomData,
+            }));
+        }
+    };
     let needs_worker = {
         #[cfg(any(feature = "amd-sev", feature = "tdx"))]
         {
@@ -757,7 +812,7 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
         let _ = receiver;
     }
 
-    Ok(Vmm {
+    Ok(Built::Queued(Vmm {
         connection: ControlConnection::new(),
         inner: VmmInner::Vmm {
             vmm: inner,
@@ -770,14 +825,45 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, ConfigurationError> 
                 && !builder_cfg.split_irqchip,
         },
         _lifetime: PhantomData,
-    })
+    }))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::api::vmm_builder::*;
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(feature = "tee")))]
     use std::path::Path;
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(feature = "tee")))]
+    #[test]
+    fn managed_devices_require_the_matching_control_authority_before_loading_ram() {
+        use crate::api::{BalloonDevice, MmioDeviceManager, managed};
+        let mut queued = VmmBuilder::new();
+        let mut owned = VmmBuilder::new();
+        for builder in [&mut queued, &mut owned] {
+            builder
+                .vcpus(1)
+                .unwrap()
+                .ram_mib(64)
+                .unwrap()
+                .payload(Payload::load_firmware(Path::new("unused"), "").unwrap());
+        }
+        let mut tracked = MmioDeviceManager::new();
+        tracked.add(managed::GenerationDevice::new());
+        tracked.add(managed::BalloonDevice::new().unwrap());
+        queued.devices(tracked);
+        assert!(matches!(
+            queued.build(),
+            Err(ConfigurationError::InvalidArg(_))
+        ));
+        let mut untracked = MmioDeviceManager::new();
+        untracked.add(BalloonDevice::new().unwrap());
+        owned.devices(untracked);
+        assert!(matches!(
+            owned.build_managed(),
+            Err(ConfigurationError::InvalidArg(_))
+        ));
+    }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(feature = "tee")))]
     #[test]

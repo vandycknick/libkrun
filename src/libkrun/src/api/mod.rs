@@ -66,6 +66,11 @@ pub use devices::virtio::CrossDomainChannel;
 pub use devices::virtio::balloon::FreePageReportingMode;
 #[cfg(feature = "blk")]
 pub use devices::virtio::block::{DiskFormat, SyncMode};
+#[cfg(unix)]
+pub use devices::virtio::native_balloon::{
+    ReclaimBacking as HostReclaimBacking, ReclaimQualification as HostReclaimQualification,
+    ReclaimReason as HostReclaimReason, ReclaimStatus as HostReclaimStatus,
+};
 #[cfg(feature = "ffi")]
 pub use error::LogError;
 pub use error::{

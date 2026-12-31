@@ -40,6 +40,9 @@ allocates the last available line, subsequent MMIO devices share its single
 KVM irqfd registration. Each transport retains its own interrupt status and
 acknowledgements. Resetting or dropping one device leaves the shared notifier
 available to the other devices. A line allocated to PCI stays exclusive.
+Managed MMIO-only guests retain the shared line at GSI 15. Queued and PCI
+guests use the full range through GSI 23. New guests reserve GSI 8 for the
+RTC. Restores keep the saved routes, including older assignments of GSI 8.
 
 ### Prerequisites
 

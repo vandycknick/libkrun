@@ -70,6 +70,7 @@ fn check_terminal_responses(test_name: &str, control: VmCtl) {
     let guest_memory =
         GuestMemoryMmap::from_ranges(&[(GuestAddress(0x8000_0000), 0x1000)]).unwrap();
     let mut vmm = Vmm {
+        bindings: None,
         runtime_memory: devices::virtio::RuntimeGuestMemory::untracked(guest_memory.clone())
             .unwrap(),
         shm_manager: ShmManager::new(&arch_memory_info),

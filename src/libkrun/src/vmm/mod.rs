@@ -182,6 +182,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Vmm {
     // Guest VM core resources.
     pub(crate) guest_memory: GuestMemoryMmap,
+    #[cfg(all(unix, not(feature = "tee")))]
+    pub(crate) bindings: Option<crate::api::device_builders::ManagedBindings>,
     pub(crate) runtime_memory: devices::virtio::RuntimeGuestMemory,
     pub(crate) arch_memory_info: ArchMemoryInfo,
 
@@ -638,11 +640,8 @@ impl Vmm {
 impl Subscriber for Vmm {
     /// Handle a read event (EPOLLIN).
     fn process(&mut self, event: &EpollEvent, _: &mut EventManager) {
-        let source = event.fd();
-        let event_set = event.event_set();
-
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if source == self.vm_ctl_rx.as_raw_fd() && event_set == EventSet::IN {
+        if event.fd() == self.vm_ctl_rx.as_raw_fd() && event.event_set() == EventSet::IN {
             while let Ok(Some(req)) = self.vm_ctl_rx.try_recv() {
                 let res = match req {
                     VmCtl::Pause => self.pause(),

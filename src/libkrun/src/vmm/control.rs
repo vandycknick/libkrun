@@ -1092,6 +1092,8 @@ impl crate::vmm::managed::ManagedVmm {
         use polly::event_manager::DispatchRole;
         use std::os::fd::AsRawFd;
         events.set_dispatch_role(self.control.receiver.as_raw_fd(), DispatchRole::Control)?;
+        #[cfg(target_arch = "x86_64")]
+        events.set_dispatch_role(self.core.reset_evt.as_raw_fd(), DispatchRole::Exit)?;
         events.set_dispatch_role(self.core.exit_evt.as_raw_fd(), DispatchRole::Exit)
     }
 
