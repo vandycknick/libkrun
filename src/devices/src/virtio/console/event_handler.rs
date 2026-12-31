@@ -43,7 +43,7 @@ impl Console {
         }
     }
 
-    fn handle_activate_event(&self, event_manager: &mut EventManager) {
+    fn handle_activate_event(&mut self, event_manager: &mut EventManager) {
         debug!("console: activate event");
         if let Err(e) = self.activate_evt.read() {
             error!("Failed to consume console activate event: {e:?}");
@@ -51,9 +51,15 @@ impl Console {
 
         // The subscriber must exist as we previously registered activate_evt via
         // `interest_list()`.
-        let self_subscriber = event_manager
-            .subscriber(self.activate_evt.as_raw_fd())
-            .unwrap();
+        let self_subscriber = match event_manager.subscriber(self.activate_evt.as_raw_fd()) {
+            Ok(subscriber) => subscriber,
+            Err(error) => {
+                self.fault
+                    .get_or_insert(crate::virtio::lifecycle::ProviderFault::DeviceState);
+                log::error!("Failed to resolve console activation subscriber: {error:?}");
+                return;
+            }
+        };
 
         for (index, event) in self.queue_events.iter().enumerate().take(self.queues.len()) {
             let fd = event.as_raw_fd();
@@ -109,6 +115,9 @@ impl Console {
 
 impl Subscriber for Console {
     fn process(&mut self, event: &EpollEvent, event_manager: &mut EventManager) {
+        if !self.ingress_open() {
+            return;
+        }
         let source = event.fd();
 
         let activate_evt = self.activate_evt.as_raw_fd();

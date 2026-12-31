@@ -89,6 +89,10 @@ impl MmioTransportState {
                     crate::virtio::rng::device::RNG_STATE_MAGIC,
                     crate::virtio::rng::device::RNG_STATE_SCHEMA,
                 ),
+                TYPE_CONSOLE => (
+                    crate::virtio::console::state::CONSOLE_STATE_MAGIC,
+                    crate::virtio::console::state::CONSOLE_STATE_SCHEMA,
+                ),
                 crate::virtio::generation::DEVICE_TYPE => (
                     crate::virtio::generation::GENERATION_STATE_MAGIC,
                     crate::virtio::generation::GENERATION_STATE_SCHEMA,
@@ -3551,5 +3555,431 @@ pub(crate) mod tests {
                 .config_generation,
             43
         );
+    }
+    #[cfg(all(
+        feature = "native-device-probe",
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(feature = "tee")
+    ))]
+    #[test]
+    fn terminal_transport_console_reaps_blocked_tx_from_every_lifecycle_stage_without_drain() {
+        use crate::legacy::{IrqChipDevice, KvmIoapic};
+        use crate::virtio::console::port_io;
+        use crate::virtio::lifecycle::VirtioStateProvider;
+        use polly::event_manager::{BarrierGeneration, OperationId};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+
+        for (stage, unsupported_shape) in [
+            (ProviderStage::Running, false),
+            (ProviderStage::Running, true),
+            (ProviderStage::Quiescing, false),
+            (ProviderStage::Quiesced, false),
+            (ProviderStage::Resuming, false),
+        ] {
+            let (host, peer) = UnixStream::pair().unwrap();
+            let console = Arc::new(Mutex::new(
+                Console::new(vec![PortDescription::output_pipe(
+                    if unsupported_shape {
+                        "x".repeat(257)
+                    } else {
+                        "output".into()
+                    },
+                    port_io::output_to_raw_fd_dup(host.as_raw_fd()).unwrap(),
+                )])
+                .unwrap(),
+            ));
+            let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 4 << 20)]).unwrap();
+            let mut transport = MmioTransport::new(
+                memory.clone(),
+                Arc::new(Mutex::new(IrqChipDevice::new(Box::new(KvmIoapic {})))),
+                console.clone(),
+            )
+            .unwrap();
+            transport.set_attachment_address(0x1000).unwrap();
+            if unsupported_shape {
+                assert_eq!(
+                    transport.preflight_quiesce(),
+                    Err(ProviderFault::Unsupported)
+                );
+            }
+            for (index, queue) in transport
+                .state
+                .queues
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .enumerate()
+            {
+                let base = index as u64 * 0x1000;
+                queue.size = 32;
+                queue.ready = true;
+                queue.desc_table = GuestAddress(base);
+                queue.avail_ring = GuestAddress(base + 0x400);
+                queue.used_ring = GuestAddress(base + 0x800);
+            }
+            let request = |operation| BarrierRequest {
+                key: BarrierKey {
+                    operation: OperationId(operation),
+                    generation: BarrierGeneration(1),
+                },
+                deadline: Instant::now() + Duration::from_secs(5),
+            };
+            transport.state.activate(transport.device_interrupt.clone());
+            transport.state.device_status = 15;
+            {
+                let mut console = console.lock().expect("actual console owner");
+                console.ports[0].opened = true;
+                console.start_port(0).unwrap();
+            }
+            if matches!(stage, ProviderStage::Quiesced | ProviderStage::Resuming) {
+                let pause = request(1);
+                transport.begin_quiesce_inner(pause, false).unwrap();
+                while transport.poll_quiesce(pause.key).unwrap().is_pending() {
+                    assert!(Instant::now() < pause.deadline);
+                    std::thread::yield_now();
+                }
+            }
+            if stage != ProviderStage::Quiesced {
+                memory
+                    .write_slice(&vec![0x5a; 2 << 20], GuestAddress(0x10000))
+                    .unwrap();
+                memory.write_obj(0x10000u64, GuestAddress(0x1000)).unwrap();
+                memory.write_obj(2u32 << 20, GuestAddress(0x1008)).unwrap();
+                memory.write_obj(0u16, GuestAddress(0x100c)).unwrap();
+                memory.write_obj(0u16, GuestAddress(0x1404)).unwrap();
+                memory.write_obj(1u16, GuestAddress(0x1402)).unwrap();
+                if stage == ProviderStage::Resuming {
+                    transport.begin_resume(request(2)).unwrap();
+                } else {
+                    console.lock().expect("actual console owner").ports[0].notify_tx();
+                }
+                let observation_deadline = request(3).deadline;
+                loop {
+                    let observation = match console
+                        .lock()
+                        .expect("actual console owner")
+                        .output_observations()
+                    {
+                        Ok(observations) => observations[0],
+                        Err(ProviderFault::LockBusy) => {
+                            assert!(Instant::now() < observation_deadline);
+                            std::thread::yield_now();
+                            continue;
+                        }
+                        Err(fault) => panic!("actual output observation failed: {fault:?}"),
+                    };
+                    if observation.blocked_head == Some(0) {
+                        assert!(observation.worker_handle_retained);
+                        assert!(!observation.worker_finished);
+                        assert!(observation.bytes_written > 0);
+                        assert!(observation.write_remaining > 0);
+                        break;
+                    }
+                    assert!(Instant::now() < observation_deadline, "TX did not block");
+                    std::thread::yield_now();
+                }
+                if stage == ProviderStage::Quiescing {
+                    let mut pause = request(4);
+                    pause.deadline = Instant::now() + Duration::from_millis(40);
+                    transport.begin_quiesce_inner(pause, false).unwrap();
+                    assert!(transport.poll_quiesce(pause.key).unwrap().is_pending());
+                    while Instant::now() < pause.deadline {
+                        std::thread::yield_now();
+                    }
+                    assert_eq!(
+                        transport.poll_quiesce(pause.key).unwrap_err().fault,
+                        ProviderFault::Deadline
+                    );
+                }
+            }
+            assert_eq!(transport.lifecycle_snapshot().stage, stage);
+            let stop = request(5);
+            assert!(transport.poll_stop(stop).unwrap().is_pending());
+            assert_eq!(
+                transport.lifecycle_snapshot().stage,
+                ProviderStage::Stopping
+            );
+            assert!(transport.capture_transport(stop.key).is_err());
+            assert!(transport.capture_device_state(stop.key).is_err());
+            assert!(transport.begin_resume(request(6)).is_err());
+            while transport.poll_stop(stop).unwrap().is_pending() {
+                assert!(Instant::now() < stop.deadline, "terminal TX did not reap");
+                std::thread::yield_now();
+            }
+            assert_eq!(transport.lifecycle_snapshot().stage, ProviderStage::Stopped);
+            assert!(transport.poll_stop(stop).unwrap().is_ready());
+            assert!(transport.capture_transport(stop.key).is_err());
+            assert!(transport.capture_device_state(stop.key).is_err());
+            let console = console.lock().expect("actual console owner");
+            assert!(console.capture_payload(stop.key).is_err());
+            assert!(console.preflight().is_err());
+            let observation = console.output_observations().unwrap()[0];
+            assert!(!observation.worker_handle_retained);
+            assert_eq!(memory.read_obj::<u16>(GuestAddress(0x1802)).unwrap(), 0);
+            assert_eq!(transport.interrupt.status(), 0);
+            assert!(transport.escrow.returned.is_none() || stage == ProviderStage::Quiesced);
+            drop(console);
+            // The reader is never touched while terminal cleanup owns TX.
+            drop(peer);
+        }
+    }
+
+    #[cfg(all(
+        feature = "native-device-probe",
+        target_os = "linux",
+        target_arch = "x86_64",
+        not(feature = "tee")
+    ))]
+    #[test]
+    fn cleanup_two_real_console_workers_continue_after_observer_deadline_without_rebinding() {
+        use crate::legacy::{IrqChipDevice, KvmIoapic};
+        use crate::virtio::console::port_io;
+        use polly::event_manager::{BarrierGeneration, OperationId};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::time::Duration;
+        fn console_owner(console: &Arc<Mutex<Console>>) -> std::sync::MutexGuard<'_, Console> {
+            match console.lock() {
+                Ok(owner) => owner,
+                Err(error) => panic!("actual console owner poisoned: {error}"),
+            }
+        }
+
+        let make_console = |address, blocked| {
+            let (host, peer) = UnixStream::pair().unwrap();
+            let console = Arc::new(Mutex::new(
+                Console::new(vec![PortDescription::output_pipe(
+                    "output",
+                    port_io::output_to_raw_fd_dup(host.as_raw_fd()).unwrap(),
+                )])
+                .unwrap(),
+            ));
+            let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 4 << 20)]).unwrap();
+            let mut transport = MmioTransport::new(
+                memory.clone(),
+                Arc::new(Mutex::new(IrqChipDevice::new(Box::new(KvmIoapic {})))),
+                console.clone(),
+            )
+            .unwrap();
+            transport.set_attachment_address(address).unwrap();
+            for (index, queue) in transport
+                .state
+                .queues
+                .as_mut()
+                .unwrap()
+                .iter_mut()
+                .enumerate()
+            {
+                let base = index as u64 * 0x1000;
+                queue.size = 32;
+                queue.ready = true;
+                queue.desc_table = GuestAddress(base);
+                queue.avail_ring = GuestAddress(base + 0x400);
+                queue.used_ring = GuestAddress(base + 0x800);
+            }
+            transport.state.activate(transport.device_interrupt.clone());
+            transport.state.device_status = 15;
+            {
+                let mut device = console_owner(&console);
+                device.ports[0].opened = true;
+                device.start_port(0).unwrap();
+            }
+            if blocked {
+                memory
+                    .write_slice(&vec![0x5a; 2 << 20], GuestAddress(0x10000))
+                    .unwrap();
+                memory.write_obj(0x10000u64, GuestAddress(0x1000)).unwrap();
+                memory.write_obj(2u32 << 20, GuestAddress(0x1008)).unwrap();
+                memory.write_obj(0u16, GuestAddress(0x100c)).unwrap();
+                memory.write_obj(0u16, GuestAddress(0x1404)).unwrap();
+                memory.write_obj(1u16, GuestAddress(0x1402)).unwrap();
+                console_owner(&console).ports[0].notify_tx();
+                let limit = Instant::now() + Duration::from_secs(5);
+                loop {
+                    match console_owner(&console).output_observations() {
+                        Ok(observed) if observed[0].blocked_head == Some(0) => {
+                            assert!(observed[0].worker_handle_retained);
+                            assert!(!observed[0].worker_finished);
+                            assert!(observed[0].bytes_written > 0);
+                            assert!(observed[0].write_remaining > 0);
+                            break;
+                        }
+                        Ok(_) | Err(ProviderFault::LockBusy) => {}
+                        Err(fault) => panic!("real output observation: {fault:?}"),
+                    }
+                    assert!(Instant::now() < limit);
+                    std::thread::yield_now();
+                }
+            }
+            (transport, console, memory, peer)
+        };
+        for accepted_second in [true, false] {
+            let (mut first, first_console, _, first_peer) = make_console(0x1000, false);
+            let (mut second, second_console, second_memory, second_peer) =
+                make_console(0x2000, true);
+            let cleanup = BarrierRequest {
+                key: BarrierKey {
+                    operation: OperationId(70),
+                    generation: BarrierGeneration(9),
+                },
+                deadline: Instant::now() + Duration::from_millis(40),
+            };
+            assert!(first.poll_cleanup(cleanup).unwrap().is_pending());
+            if accepted_second {
+                assert!(second.poll_cleanup(cleanup).unwrap().is_pending());
+            }
+            let held = console_owner(&second_console);
+            let limit = Instant::now() + Duration::from_secs(5);
+            loop {
+                match first.poll_cleanup(cleanup) {
+                    Ok(Poll::Ready(())) => break,
+                    Ok(Poll::Pending) => {}
+                    Err(error) => panic!("first real worker cleanup: {error:?}"),
+                }
+                assert!(Instant::now() < limit);
+                std::thread::yield_now();
+            }
+            let completed = first.lifecycle_snapshot();
+            assert_eq!(completed.request, Some(cleanup));
+            assert_eq!(completed.stage, ProviderStage::Stopped);
+            assert!(
+                !console_owner(&first_console).output_observations().unwrap()[0]
+                    .worker_handle_retained
+            );
+            while Instant::now() < cleanup.deadline {
+                std::thread::yield_now();
+            }
+            let delayed = second.poll_cleanup(cleanup);
+            if accepted_second {
+                assert_eq!(delayed.unwrap_err().fault, ProviderFault::Deadline);
+                assert_eq!(second.lifecycle_snapshot().request, Some(cleanup));
+                assert_eq!(second.lifecycle_snapshot().stage, ProviderStage::Stopping);
+            } else {
+                assert!(delayed.unwrap().is_pending());
+                assert_eq!(second.lifecycle_snapshot().request, None);
+                assert_eq!(second.lifecycle_snapshot().stage, ProviderStage::Running);
+            }
+            assert!(held.output_observations().unwrap()[0].worker_handle_retained);
+            assert!(first.poll_cleanup(cleanup).unwrap().is_ready());
+            assert_eq!(first.lifecycle_snapshot(), completed);
+            drop(held);
+            let observed_later = BarrierRequest {
+                deadline: limit,
+                ..cleanup
+            };
+            let mut native_request = None;
+            loop {
+                let outcome = second.poll_cleanup(if accepted_second {
+                    observed_later
+                } else {
+                    cleanup
+                });
+                let snapshot = second.lifecycle_snapshot();
+                if native_request.is_none() {
+                    native_request = snapshot.request;
+                }
+                assert_eq!(snapshot.request, native_request);
+                match outcome {
+                    Ok(Poll::Ready(())) => break,
+                    Ok(Poll::Pending) => {}
+                    Err(error) if error.fault == ProviderFault::Deadline => {}
+                    Err(error) => panic!("second real worker cleanup: {error:?}"),
+                }
+                assert!(Instant::now() < limit);
+                std::thread::yield_now();
+            }
+            let native = native_request.unwrap();
+            assert_eq!(native.key, cleanup.key);
+            if accepted_second {
+                assert_eq!(native, cleanup);
+                assert_eq!(
+                    second.lifecycle_snapshot().failure.unwrap().fault,
+                    ProviderFault::Deadline
+                );
+                assert_eq!(
+                    second.poll_stop(cleanup).unwrap_err().fault,
+                    ProviderFault::Deadline
+                );
+            } else {
+                assert!(native.deadline > cleanup.deadline);
+                assert_eq!(
+                    second.poll_stop(cleanup).unwrap_err().fault,
+                    ProviderFault::ForeignBarrier
+                );
+            }
+            assert_eq!(second.lifecycle_snapshot().stage, ProviderStage::Stopped);
+            assert!(
+                !console_owner(&second_console)
+                    .output_observations()
+                    .unwrap()[0]
+                    .worker_handle_retained
+            );
+            assert_eq!(
+                second_memory.read_obj::<u16>(GuestAddress(0x1802)).unwrap(),
+                0
+            );
+            assert_eq!(second.interrupt.status(), 0);
+            assert!(second.capture_transport(native.key).is_err());
+            assert!(second.capture_device_state(native.key).is_err());
+            assert!(second.begin_resume(observed_later).is_err());
+            assert!(first.poll_cleanup(observed_later).unwrap().is_ready());
+            assert_eq!(first.lifecycle_snapshot(), completed);
+            drop(first_peer);
+            drop(second_peer);
+        }
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    #[test]
+    fn cleanup_terminal_deadline_does_not_hide_invalid_retained_queue() {
+        use crate::legacy::{IrqChipDevice, KvmIoapic};
+        use polly::event_manager::{BarrierGeneration, OperationId};
+        use std::time::Duration;
+        let rng = Arc::new(Mutex::new(Rng::new().unwrap()));
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let mut transport = MmioTransport::new(
+            memory,
+            Arc::new(Mutex::new(IrqChipDevice::new(Box::new(KvmIoapic {})))),
+            rng,
+        )
+        .unwrap();
+        transport.set_attachment_address(0x1000).unwrap();
+        let request = BarrierRequest {
+            key: BarrierKey {
+                operation: OperationId(71),
+                generation: BarrierGeneration(9),
+            },
+            deadline: Instant::now() + Duration::from_millis(20),
+        };
+        assert!(transport.poll_cleanup(request).unwrap().is_pending());
+        assert!(
+            transport.state.queues.as_mut().unwrap()[0]
+                .undo_pop(0)
+                .is_err()
+        );
+        assert!(
+            transport.state.queues.as_ref().unwrap()[0]
+                .capture_state()
+                .is_err()
+        );
+        while Instant::now() < request.deadline {
+            std::thread::yield_now();
+        }
+        for _ in 0..3 {
+            assert!(transport.poll_cleanup(request).is_err());
+            assert_eq!(
+                transport.lifecycle_snapshot().stage,
+                ProviderStage::Stopping
+            );
+            assert_eq!(transport.lifecycle_snapshot().request, Some(request));
+            assert_eq!(
+                transport.lifecycle_snapshot().failure.unwrap().fault,
+                ProviderFault::Deadline
+            );
+            assert!(transport.capture_transport(request.key).is_err());
+        }
     }
 }

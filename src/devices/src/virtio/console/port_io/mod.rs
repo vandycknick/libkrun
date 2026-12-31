@@ -22,13 +22,13 @@ pub trait PortInput {
     #[cfg(windows)]
     fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, io::Error>;
 
-    fn wait_until_readable(&self, stopfd: Option<&EventFd>);
+    fn wait_until_readable(&self, stopfd: Option<&EventFd>) -> io::Result<()>;
 }
 
 pub trait PortOutput {
     fn write_volatile(&mut self, buf: ReadView<'_>) -> Result<usize, io::Error>;
 
-    fn wait_until_writable(&self);
+    fn wait_until_writable(&self, terminal_stopfd: &EventFd) -> io::Result<()>;
 }
 
 /// Terminal properties associated with this port
@@ -93,7 +93,9 @@ impl PortOutput for PortOutputLog {
         Ok(buf.len())
     }
 
-    fn wait_until_writable(&self) {}
+    fn wait_until_writable(&self, _terminal_stopfd: &EventFd) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 pub struct PortInputEmpty {}

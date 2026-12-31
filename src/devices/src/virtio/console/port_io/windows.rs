@@ -129,16 +129,16 @@ impl PortInput for PortInputHandle {
         Ok(bytes_read as usize)
     }
 
-    fn wait_until_readable(&self, stopfd: Option<&EventFd>) {
+    fn wait_until_readable(&self, stopfd: Option<&EventFd>) -> io::Result<()> {
         if !self.handle.is_terminal() {
             std::thread::sleep(std::time::Duration::from_millis(10));
-            return;
+            return Ok(());
         }
         let mut handles = vec![self.as_raw_handle()];
         if let Some(s) = stopfd {
             handles.push(s.as_raw_fd());
         }
-        wait_for_handles(&handles);
+        wait_for_handles(&handles)
     }
 }
 
@@ -187,9 +187,9 @@ impl PortInput for PortInputEmpty {
         Ok(0)
     }
 
-    fn wait_until_readable(&self, stopfd: Option<&EventFd>) {
+    fn wait_until_readable(&self, stopfd: Option<&EventFd>) -> io::Result<()> {
         let handles: Vec<_> = stopfd.iter().map(|s| s.as_raw_fd()).collect();
-        wait_for_handles(&handles);
+        wait_for_handles(&handles)
     }
 }
 
@@ -223,10 +223,8 @@ impl PortOutput for PortOutputHandle {
         }
     }
 
-    fn wait_until_writable(&self) {
-        // Because WriteFile is blocking, `write_volatile` will natively pause the
-        // thread until space is available. It will never return io::ErrorKind::WouldBlock.
-        // Therefore, `process_tx` will never invoke this function on Windows.
+    fn wait_until_writable(&self, _terminal_stopfd: &EventFd) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -257,18 +255,19 @@ fn dup_handle(raw: *mut core::ffi::c_void) -> Result<OwnedHandle, io::Error> {
 }
 
 /// Block until at least one of the given Windows HANDLEs becomes signaled.
-fn wait_for_handles(handles: &[*mut core::ffi::c_void]) {
-    match handles.len() {
-        0 => std::thread::sleep(std::time::Duration::MAX),
-        1 => unsafe {
-            WaitForSingleObject(handles[0], INFINITE);
+fn wait_for_handles(handles: &[*mut core::ffi::c_void]) -> io::Result<()> {
+    let result = match handles {
+        [handle] => unsafe { WaitForSingleObject(*handle, INFINITE) },
+        _ => unsafe {
+            WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), FALSE, INFINITE)
         },
-        n => unsafe {
-            WaitForMultipleObjects(n as u32, handles.as_ptr(), FALSE, INFINITE);
-        },
+    };
+    if result == u32::MAX {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use std::io;
