@@ -84,19 +84,19 @@ fn walk_descriptor_chain(
     }
 }
 
-#[cfg(any(feature = "blk", test))]
+#[cfg(any(not(feature = "tee"), feature = "blk", test))]
 pub(crate) struct DescriptorChainSnapshot {
     descriptors: Vec<Descriptor>,
     seen: Vec<u64>,
     limit: usize,
 }
 
-#[cfg(any(feature = "blk", test))]
+#[cfg(any(not(feature = "tee"), feature = "blk", test))]
 pub(crate) struct ValidatedDescriptorChain<'a> {
     descriptors: &'a [Descriptor],
 }
 
-#[cfg(any(feature = "blk", test))]
+#[cfg(any(not(feature = "tee"), feature = "blk", test))]
 impl DescriptorChainSnapshot {
     pub(crate) fn new(max_size: u16) -> Self {
         let limit = usize::from(max_size);
@@ -136,7 +136,7 @@ impl DescriptorChainSnapshot {
     }
 }
 
-#[cfg(any(feature = "blk", test))]
+#[cfg(any(not(feature = "tee"), feature = "blk", test))]
 impl ValidatedDescriptorChain<'_> {
     pub(crate) fn descriptors(&self) -> &[Descriptor] {
         self.descriptors

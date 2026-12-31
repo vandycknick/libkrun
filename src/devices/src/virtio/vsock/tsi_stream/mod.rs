@@ -454,7 +454,10 @@ impl TsiStreamProxy {
             }
 
             if len == 0 {
-                queue.undo_pop();
+                if let Err(error) = queue.undo_pop(head.index) {
+                    error!("failed to return unused descriptor: {error}");
+                    break;
+                }
                 break;
             } else {
                 self.push_cnt += Wrapping(len as u32);

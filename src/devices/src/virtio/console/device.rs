@@ -153,7 +153,10 @@ impl Console {
                     }
                 }
             } else {
-                control_rx.queue.undo_pop();
+                if let Err(error) = control_rx.queue.undo_pop(head.index) {
+                    error!("failed to return unused descriptor: {error}");
+                    break;
+                }
                 break;
             }
         }

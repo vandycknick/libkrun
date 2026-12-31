@@ -388,7 +388,10 @@ impl NetWorker {
                     raise_irq = true;
                 }
                 Err(WriteError::NothingWritten) => {
-                    tx_queue.undo_pop();
+                    if let Err(error) = tx_queue.undo_pop(head_index) {
+                        error!("failed to return unused descriptor: {error}");
+                        break;
+                    }
                     result = Err(TxError::Backend(WriteError::NothingWritten));
                     break;
                 }

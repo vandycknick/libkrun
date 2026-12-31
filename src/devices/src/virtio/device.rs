@@ -13,6 +13,7 @@ use super::{ActivateResult, Queue, device_status};
 use crate::BusWriteAction;
 use crate::virtio::AsAny;
 use crate::virtio::RuntimeGuestMemory;
+use crate::virtio::lifecycle::VirtioStateProvider;
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
 use vm_memory::{GuestMemoryRegion, GuestRegionMmap};
@@ -107,7 +108,7 @@ pub(crate) struct VirtioTransportState {
     pub(crate) queue_select: u32,
     pub(crate) device_status: u32,
     pub(crate) config_generation: u32,
-    mem: RuntimeGuestMemory,
+    pub(crate) mem: RuntimeGuestMemory,
     pub(crate) queues: Option<Vec<Queue>>,
     queue_evts: Vec<Arc<EventFd>>,
     pub(crate) queue_config: Vec<QueueConfig>,
@@ -282,11 +283,10 @@ impl VirtioTransportState {
                 self.device_status |= FAILED;
             }
             _ if status == 0 => {
-                let device_activated = self.locked_device().is_activated();
-                if device_activated {
-                    debug!("reset device while it's still in active state");
-                }
-                if device_activated && !self.locked_device().reset() {
+                let mut device = self.locked_device();
+                let failed = device.reset_required() && !device.reset();
+                drop(device);
+                if failed {
                     self.device_status |= FAILED;
                 }
 
@@ -462,6 +462,20 @@ pub trait VirtioDevice: AsAny + Send {
 
     /// Checks if the resources of this device are activated.
     fn is_activated(&self) -> bool;
+
+    /// Missing providers refuse live admission even for inactive devices.
+    fn state_provider(&self) -> Option<&dyn VirtioStateProvider> {
+        None
+    }
+
+    fn state_provider_mut(&mut self) -> Option<&mut dyn VirtioStateProvider> {
+        None
+    }
+
+    /// Whether guest reset must consult the backend before resetting transport state.
+    fn reset_required(&self) -> bool {
+        self.is_activated()
+    }
 
     /// Optionally deactivates this device. The device should drop its queues.
     /// After reset, the transport will recreate queues from queue_config().

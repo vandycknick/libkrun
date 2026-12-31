@@ -949,6 +949,9 @@ mod tests {
                 None,
             );
             let mut pool = parallel.then(|| ReadPool::new(2, &worker.disk));
+            queue.avail.ring[0].set(head.index);
+            queue.avail.idx.set(1);
+            let head = worker.device_queue.queue.pop(&mem).unwrap();
             worker.dispatch_request(&mem, pool.as_mut(), head);
             if let Some(pool) = pool.as_mut()
                 && pool.pending != 0
