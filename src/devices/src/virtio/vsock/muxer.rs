@@ -223,7 +223,7 @@ impl VsockMuxer {
             queue: None,
             mem: None,
             rxq,
-            epoll: Epoll::new().unwrap(),
+            epoll: Epoll::new().map_err(VsockError::EventFd)?,
             interrupt: None,
             proxy_map: Arc::new(RwLock::new(ProxyTable::default())),
             reaper_sender: None,
@@ -240,7 +240,11 @@ impl VsockMuxer {
         mem: RuntimeGuestMemory,
         queue: Arc<Mutex<VirtQueue>>,
         interrupt: InterruptTransport,
-    ) {
+        activate_evt: &EventFd,
+    ) -> std::io::Result<()> {
+        let epoll = self.epoll.try_clone()?;
+        let rx_available = self.rx_available_evt.try_clone()?;
+        activate_evt.write(1)?;
         self.queue = Some(queue.clone());
         self.mem = Some(mem.clone());
         self.interrupt = Some(interrupt.clone());
@@ -256,7 +260,7 @@ impl VsockMuxer {
 
         let thread = MuxerThread::new(
             self.cid,
-            self.epoll.clone(),
+            epoll,
             self.rxq.clone(),
             self.proxy_map.clone(),
             mem,
@@ -264,13 +268,14 @@ impl VsockMuxer {
             interrupt.clone(),
             sender.clone(),
             self.unix_ipc_port_map.clone().unwrap_or_default(),
-            self.rx_available_evt.try_clone().unwrap(),
+            rx_available,
         );
         thread.run();
 
         self.reaper_sender = Some(sender);
         let reaper = ReaperThread::new(receiver, self.proxy_map.clone());
         reaper.run();
+        Ok(())
     }
 
     pub(crate) fn has_pending_rx(&self) -> bool {
@@ -1452,7 +1457,7 @@ mod stream_tests {
         muxer.reaper_sender = Some(sender.clone());
         let thread = MuxerThread::new(
             muxer.cid,
-            muxer.epoll.clone(),
+            muxer.epoll.try_clone().unwrap(),
             muxer.rxq.clone(),
             muxer.proxy_map.clone(),
             mem.clone(),
@@ -1462,7 +1467,7 @@ mod stream_tests {
             HashMap::new(),
             muxer.rx_available_evt.try_clone().unwrap(),
         );
-        let mut poll = muxer.epoll.clone();
+        let mut poll = muxer.epoll.try_clone().unwrap();
         let dispatch = |poll: &mut Epoll| {
             let mut events = [EpollEvent::default(); 1];
             assert_eq!(poll.wait(1, 2000, &mut events).unwrap(), 1);
