@@ -8,7 +8,7 @@ use arch_gen::x86::msr_index::*;
 use kvm_bindings::{MsrList, Msrs, kvm_msr_entry};
 use kvm_ioctls::{Kvm, VcpuFd};
 
-use super::super::msr::{Error, MTRR_ENABLE, MTRR_MEM_TYPE_WB};
+use crate::x86_64::msr::{Error, MTRR_ENABLE, MTRR_MEM_TYPE_WB};
 
 type Result<T> = result::Result<T, Error>;
 
@@ -213,7 +213,8 @@ fn create_boot_msr_entries() -> Vec<kvm_msr_entry> {
 /// * `vcpu` - Structure for the VCPU that holds the VCPU's fd.
 pub fn setup_msrs(vcpu: &VcpuFd) -> Result<()> {
     let entry_vec = create_boot_msr_entries();
-    let msrs = Msrs::from_entries(&entry_vec).unwrap();
+    let msrs =
+        Msrs::from_entries(&entry_vec).map_err(|_| Error::ModelSpecificRegisterAllocation)?;
     vcpu.set_msrs(&msrs)
         .map_err(Error::SetModelSpecificRegisters)
         .and_then(|msrs_written| {
@@ -231,19 +232,37 @@ pub fn setup_msrs(vcpu: &VcpuFd) -> Result<()> {
 ///
 /// * `kvm_fd` - Structure that holds the KVM's fd.
 pub fn supported_guest_msrs(kvm_fd: &Kvm) -> Result<MsrList> {
-    let mut msr_list = kvm_fd
-        .get_msr_index_list()
-        .map_err(Error::GetSupportedModelSpecificRegisters)?;
+    let mut msr_list = raw_guest_msrs(kvm_fd)?;
 
     msr_list.retain(|msr_index| msr_should_serialize(*msr_index));
 
     Ok(msr_list)
 }
 
+/// Complete inventory for live capture, classified by the effective guest CPU contract.
+pub fn raw_guest_msrs(kvm_fd: &Kvm) -> Result<MsrList> {
+    kvm_fd
+        .get_msr_index_list()
+        .map_err(Error::GetSupportedModelSpecificRegisters)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::x86_64::linux::msr::*;
     use kvm_ioctls::Kvm;
+
+    #[test]
+    fn live_inventory_retains_every_kvm_index() {
+        let kvm = Kvm::new().unwrap();
+        let raw = raw_guest_msrs(&kvm).unwrap();
+        assert_eq!(raw.as_slice(), kvm.get_msr_index_list().unwrap().as_slice());
+        let boot = supported_guest_msrs(&kvm).unwrap();
+        assert!(
+            boot.as_slice()
+                .iter()
+                .all(|index| raw.as_slice().contains(index))
+        );
+    }
 
     #[test]
     fn test_msr_whitelist() {
