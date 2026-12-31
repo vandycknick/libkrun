@@ -796,6 +796,17 @@ fn set_console(cmdline: &mut Cmdline, console: &str) -> Result<(), StartMicrovmE
     Ok(())
 }
 
+#[cfg(all(
+    not(any(feature = "tee", feature = "aws-nitro")),
+    any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+pub(crate) mod restore;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ControlMode {
     Queued,
@@ -2588,6 +2599,25 @@ fn load_cmdline(vmm: &Vmm) -> std::result::Result<(), StartMicrovmError> {
             .map_err(StartMicrovmError::LoadCommandline)?,
     )
     .map_err(StartMicrovmError::LoadCommandline)
+}
+
+#[cfg(all(target_os = "linux", not(feature = "tee")))]
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
+pub(crate) fn setup_vm_tracked(
+    domain: Arc<arch::guest_memory::MemoryDomain>,
+    construction: &arch::guest_memory::ConstructionAuthority,
+) -> std::result::Result<(Vm, arch::guest_memory::CpuTrackingEpoch), StartMicrovmError> {
+    let kvm = KvmContext::new()
+        .map_err(Error::KvmContext)
+        .map_err(StartMicrovmError::Internal)?;
+    let mut vm = Vm::new(kvm.fd())
+        .map_err(Error::Vm)
+        .map_err(StartMicrovmError::Internal)?;
+    let epoch = vm
+        .memory_init_tracked(domain, construction, kvm.max_memslots())
+        .map_err(Error::DirtyMemory)
+        .map_err(StartMicrovmError::Internal)?;
+    Ok((vm, epoch))
 }
 
 #[cfg(all(target_os = "linux", not(feature = "tee")))]

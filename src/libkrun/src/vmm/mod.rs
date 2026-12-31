@@ -30,7 +30,7 @@ pub mod signal_handler;
 pub mod vmm_config;
 
 #[cfg(target_os = "linux")]
-mod linux;
+pub(crate) mod linux;
 #[cfg(target_os = "linux")]
 use crate::vmm::linux::vstate;
 #[cfg(target_os = "macos")]
@@ -705,7 +705,7 @@ impl Vmm {
         }
     }
 
-    fn terminal_events(&self) -> Vec<EpollEvent> {
+    pub(crate) fn terminal_events(&self) -> Vec<EpollEvent> {
         #[allow(unused_mut)]
         let mut list = vec![EpollEvent::new(
             EventSet::IN,

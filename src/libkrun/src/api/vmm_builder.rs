@@ -1,3 +1,14 @@
+#[cfg(all(
+    not(any(feature = "tee", feature = "aws-nitro")),
+    any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+pub(crate) mod restored;
 use std::marker::PhantomData;
 #[cfg(not(target_os = "windows"))]
 use std::os::fd::{AsRawFd, BorrowedFd};
@@ -781,6 +792,7 @@ fn build_vm(
                 event_manager,
                 #[cfg(target_os = "macos")]
                 shutdown_efd,
+                _restore_files: Vec::new(),
                 _lifetime: PhantomData,
             }));
         }

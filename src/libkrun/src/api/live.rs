@@ -13,6 +13,30 @@
 ))]
 pub mod irq_probe;
 
+#[cfg(all(
+    not(any(feature = "tee", feature = "aws-nitro")),
+    any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+pub mod inspection;
+
+#[cfg(all(
+    not(any(feature = "tee", feature = "aws-nitro")),
+    any(
+        all(
+            target_os = "linux",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+pub mod restore;
+
 pub use arch::guest_memory::{
     BackingKind, DirtyEffect, DirtyFailure, DirtyLocation, DirtyOperation, TrackingMode,
 };
