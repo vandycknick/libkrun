@@ -1029,7 +1029,11 @@ pub enum KvmCaptureProfile {
         speaker_or_counter_consumer: bool,
     },
 }
-#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+#[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
 impl KvmCaptureProfile {
     pub(crate) fn from_restored_execution(
         execution: &crate::vmm::execution::ValidatedExecution,

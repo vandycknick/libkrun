@@ -21,7 +21,9 @@ use devices::virtio::generation::{
     GenerationSnapshot,
 };
 pub use polly::event_manager::{BarrierGeneration, BarrierKey, BarrierRequest, OperationId};
-use utils::pollable_channel::{PollableChannelReciever, PollableChannelSender, pollable_channel};
+#[cfg(any(test, not(feature = "tee")))]
+use utils::pollable_channel::pollable_channel;
+use utils::pollable_channel::{PollableChannelReciever, PollableChannelSender};
 
 use crate::vmm::execution::{CpuExecutionInput, CpuExecutionState};
 use crate::vmm::vstate::VcpuHandle;
@@ -193,6 +195,7 @@ impl GenerationTicket {
 #[derive(Clone, Debug)]
 pub(crate) enum GenerationAuthority {
     Pause(PauseToken),
+    #[cfg(any(test, native_device_driver))]
     Restore(BarrierKey),
     RestoreToken(RestoreToken),
 }
@@ -230,10 +233,12 @@ pub enum ControlReply {
 pub(crate) enum RequestKind {
     Pause(PauseOwner),
     Resume(PauseToken),
+    #[cfg(native_device_driver)]
     ReleaseRestore,
     CancelPause(OperationId),
     Status,
     Stop,
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     CleanupRestore,
     PrepareGeneration {
         authority: GenerationAuthority,
@@ -241,10 +246,25 @@ pub(crate) enum RequestKind {
         deadline: Instant,
     },
     ResumeGeneration(PauseToken, GenerationTicket),
+    #[cfg(native_device_driver)]
     ReleaseRestoreGeneration(GenerationTicket),
     GenerationSnapshot,
     Live(live::LiveRequest),
     ResumeRestored(RestoreToken, GenerationTicket),
+}
+
+impl RequestKind {
+    fn is_restore_cleanup(&self) -> bool {
+        #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
+        if matches!(self, Self::CleanupRestore) {
+            return true;
+        }
+        false
+    }
+
+    fn is_stop(&self) -> bool {
+        matches!(self, Self::Stop) || self.is_restore_cleanup()
+    }
 }
 
 #[derive(Debug)]
@@ -263,6 +283,7 @@ pub(crate) struct ControlClient {
 }
 
 impl ControlClient {
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn channel() -> std::io::Result<(Self, PollableChannelReciever<ControlRequest>)> {
         let (tx, rx) = pollable_channel()?;
         Ok((
@@ -280,6 +301,7 @@ impl ControlClient {
             .map_err(|_| ControlFailure::Exhausted)
     }
 
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     pub(crate) fn begin_restore_cleanup(&self, deadline: Instant) -> Result<(), ControlFailure> {
         if Instant::now() >= deadline {
             return Err(ControlFailure::Deadline);
@@ -355,6 +377,7 @@ impl CpuController {
         self.released_any
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn capture_complete(&self, request: RequestId, key: BarrierKey) -> bool {
         self.batches.last().is_some_and(|batch| {
             batch.command.request == request
@@ -368,6 +391,7 @@ impl CpuController {
         })
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn constructed_cpu(&mut self) {
         self.count += 1;
     }
@@ -380,6 +404,7 @@ impl CpuController {
         }
     }
 
+    #[cfg(any(native_device_driver, feature = "native-execution-probe"))]
     pub fn active_request(&self) -> Option<(RequestId, BarrierRequest, CpuCommandKind)> {
         self.batches.last().map(|batch| {
             (
@@ -425,6 +450,7 @@ impl CpuController {
         self.begin_execution(request, barrier, kind, &[], handles, None)
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn begin_native(
         &mut self,
         request: RequestId,
@@ -670,6 +696,7 @@ impl CpuController {
         }
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn captured(&self) -> Result<Vec<Arc<CpuExecutionState>>, ControlFailure> {
         let batch = self
             .batches
@@ -692,6 +719,7 @@ impl CpuController {
             .collect()
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn parked(&self, key: BarrierKey) -> bool {
         self.batches.last().is_some_and(|batch| {
             batch.command.kind == CpuCommandKind::Park
@@ -710,6 +738,7 @@ impl CpuController {
                 && batch.slots.iter().any(|slot| slot.accepted)
         })
     }
+    #[cfg(any(test, not(feature = "tee")))]
     pub(crate) fn captured_at(&self, key: BarrierKey) -> bool {
         self.batches.last().is_some_and(|batch| {
             batch.command.kind == CpuCommandKind::CaptureExecution
@@ -723,6 +752,7 @@ impl CpuController {
         })
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub(crate) fn poll_capture_for_rollback(
         &mut self,
         handles: &mut [VcpuHandle],
@@ -820,6 +850,7 @@ pub(crate) struct ControlOwner {
 }
 
 impl ControlOwner {
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn new(generation: BarrierGeneration) -> std::io::Result<Self> {
         let (client, receiver) = ControlClient::channel()?;
         Ok(Self {
@@ -952,6 +983,7 @@ impl ControlOwner {
                 .as_ref()
                 .map(|active| active.original)
                 .ok_or(ControlFailure::InvalidToken),
+            #[cfg(any(test, native_device_driver))]
             GenerationAuthority::Restore(key) if matches!(self.state, ControlState::RestorePrepared { key: current } if current == *key) => {
                 Ok(*key)
             }
@@ -1068,6 +1100,7 @@ impl crate::vmm::managed::ManagedVmm {
         }
         self.control.release_generation = None;
     }
+    #[cfg(any(test, not(feature = "tee")))]
     pub(crate) fn register_control_roles(
         &self,
         events: &mut polly::event_manager::EventManager,
@@ -1206,9 +1239,7 @@ impl crate::vmm::managed::ManagedVmm {
                 .try_send(Ok(ControlReply::State(self.control.state.clone())));
             return Ok(());
         }
-        if !matches!(request.kind, RequestKind::CleanupRestore)
-            && Instant::now() >= request.deadline
-        {
+        if !request.kind.is_restore_cleanup() && Instant::now() >= request.deadline {
             return Err(ControlFailure::Deadline);
         }
         #[cfg(all(
@@ -1225,29 +1256,25 @@ impl crate::vmm::managed::ManagedVmm {
             .irq_probe
             .as_ref()
             .is_some_and(|probe| probe.pending())
-            && !matches!(
-                request.kind,
-                RequestKind::Stop | RequestKind::CleanupRestore
-            )
+            && !request.kind.is_stop()
         {
             return Err(ControlFailure::Busy);
         }
-        if matches!(
-            request.kind,
-            RequestKind::Stop | RequestKind::CleanupRestore
-        ) {
+        if request.kind.is_stop() {
             // Failed-owner cleanup cannot be blocked by caller operation-ID exhaustion.
-            if !matches!(request.kind, RequestKind::CleanupRestore) {
+            if !request.kind.is_restore_cleanup() {
                 self.control.reserve(request.operation)?;
             }
-            if matches!(request.kind, RequestKind::CleanupRestore)
-                && self.control.active.as_ref().is_some_and(|active| {
-                    matches!(active.request.kind, RequestKind::CleanupRestore)
-                })
+            if request.kind.is_restore_cleanup()
+                && self
+                    .control
+                    .active
+                    .as_ref()
+                    .is_some_and(|active| active.request.kind.is_restore_cleanup())
             {
                 return Err(ControlFailure::Busy);
             }
-            let key = if matches!(request.kind, RequestKind::CleanupRestore) {
+            let key = if request.kind.is_restore_cleanup() {
                 self.control.restore_cleanup_key(request.id)
             } else {
                 BarrierKey {
@@ -1412,60 +1439,11 @@ impl crate::vmm::managed::ManagedVmm {
                 self.control.active = Some(active);
                 Ok(())
             }
-            RequestKind::ReleaseRestore
-            | RequestKind::ReleaseRestoreGeneration(_)
-            | RequestKind::ResumeRestored(_, _) => {
-                let original = self.control.restore_release_key(
-                    self.memory.has_attempt() || self.control.live.unresolved(),
-                )?;
-                if self.execution.failed_install || self.control.cpus.release_may_have_run() {
-                    return Err(ControlFailure::FailedFenced);
-                }
-                let ticket = if self.generation_binding.is_some() {
-                    let ticket = match &request.kind {
-                        RequestKind::ReleaseRestoreGeneration(ticket)
-                        | RequestKind::ResumeRestored(_, ticket) => ticket,
-                        _ => return Err(ControlFailure::InvalidToken),
-                    };
-                    self.validate_generation_ticket(ticket)?;
-                    if ticket.stopped != original || ticket.attempt.request().flags != 1 {
-                        return Err(ControlFailure::InvalidToken);
-                    }
-                    Some(ticket.clone())
-                } else {
-                    if matches!(
-                        &request.kind,
-                        RequestKind::ReleaseRestoreGeneration(_)
-                            | RequestKind::ResumeRestored(_, _)
-                    ) {
-                        return Err(ControlFailure::InvalidToken);
-                    }
-                    None
-                };
-                self.control.reserve(request.operation)?;
-                self.control.release_generation = ticket;
-                let barrier = BarrierRequest {
-                    key: BarrierKey {
-                        operation: request.operation,
-                        generation: original.generation,
-                    },
-                    deadline: request.deadline,
-                };
-                self.control.state = ControlState::Resuming { key: barrier.key };
-                self.control.active = Some(ActiveControl {
-                    request,
-                    barrier,
-                    original,
-                    owner: PauseOwner::Capture,
-                    phase: Phase::PrepareTime,
-                    failed: false,
-                    devices_begun: true,
-                    routes_begun: true,
-                    maintenance_closed: false,
-                    cpu_parked_at: None,
-                });
-                Ok(())
+            #[cfg(native_device_driver)]
+            RequestKind::ReleaseRestore | RequestKind::ReleaseRestoreGeneration(_) => {
+                self.begin_restore_release(request)
             }
+            RequestKind::ResumeRestored(_, _) => self.begin_restore_release(request),
             RequestKind::CancelPause(original) => {
                 if !matches!(self.control.state, ControlState::Pausing { key, .. } if key.operation == *original)
                 {
@@ -1535,11 +1513,61 @@ impl crate::vmm::managed::ManagedVmm {
                 }
                 Ok(())
             }
-            RequestKind::Status
-            | RequestKind::Stop
-            | RequestKind::CleanupRestore
-            | RequestKind::Live(_) => Err(ControlFailure::InvalidOperation),
+            #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
+            RequestKind::CleanupRestore => Err(ControlFailure::InvalidOperation),
+            RequestKind::Status | RequestKind::Stop | RequestKind::Live(_) => {
+                Err(ControlFailure::InvalidOperation)
+            }
         }
+    }
+
+    fn begin_restore_release(&mut self, request: ControlRequest) -> Result<(), ControlFailure> {
+        let original = self
+            .control
+            .restore_release_key(self.memory.has_attempt() || self.control.live.unresolved())?;
+        if self.execution.failed_install || self.control.cpus.release_may_have_run() {
+            return Err(ControlFailure::FailedFenced);
+        }
+        let ticket = match &request.kind {
+            RequestKind::ResumeRestored(_, ticket) => Some(ticket),
+            #[cfg(native_device_driver)]
+            RequestKind::ReleaseRestoreGeneration(ticket) => Some(ticket),
+            #[cfg(native_device_driver)]
+            RequestKind::ReleaseRestore => None,
+            _ => return Err(ControlFailure::InvalidOperation),
+        };
+        if self.generation_binding.is_some() != ticket.is_some() {
+            return Err(ControlFailure::InvalidToken);
+        }
+        if let Some(ticket) = ticket {
+            self.validate_generation_ticket(ticket)?;
+            if ticket.stopped != original || ticket.attempt.request().flags != 1 {
+                return Err(ControlFailure::InvalidToken);
+            }
+        }
+        self.control.reserve(request.operation)?;
+        self.control.release_generation = ticket.cloned();
+        let barrier = BarrierRequest {
+            key: BarrierKey {
+                operation: request.operation,
+                generation: original.generation,
+            },
+            deadline: request.deadline,
+        };
+        self.control.state = ControlState::Resuming { key: barrier.key };
+        self.control.active = Some(ActiveControl {
+            request,
+            barrier,
+            original,
+            owner: PauseOwner::Capture,
+            phase: Phase::PrepareTime,
+            failed: false,
+            devices_begun: true,
+            routes_begun: true,
+            maintenance_closed: false,
+            cpu_parked_at: None,
+        });
+        Ok(())
     }
 
     fn fail_control(&mut self, error: ControlFailure) {
@@ -2007,7 +2035,7 @@ impl crate::vmm::managed::ManagedVmm {
                     }
                     Poll::Ready(result) => result?,
                 }
-                let stopped = if matches!(active.request.kind, RequestKind::CleanupRestore) {
+                let stopped = if active.request.kind.is_restore_cleanup() {
                     self.core
                         .mmio_device_manager
                         .quiescence
@@ -2027,7 +2055,7 @@ impl crate::vmm::managed::ManagedVmm {
                 if !self.core.mmio_device_manager.poll_irq_cleanup() {
                     return Ok(false);
                 }
-                if matches!(&active.request.kind, RequestKind::CleanupRestore) {
+                if active.request.kind.is_restore_cleanup() {
                     self.control.state = ControlState::Stopped;
                     let _ = active.request.reply.try_send(Ok(ControlReply::Complete));
                     return Ok(true);

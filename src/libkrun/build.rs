@@ -2,6 +2,16 @@ use std::env;
 
 fn main() -> Result<(), env::VarError> {
     let target_os = env::var("CARGO_CFG_TARGET_OS")?;
+    println!("cargo:rustc-check-cfg=cfg(native_device_driver)");
+    if target_os == "linux"
+        && env::var("CARGO_CFG_TARGET_ARCH")? == "x86_64"
+        && env::var_os("CARGO_FEATURE_BLK").is_some()
+        && env::var_os("CARGO_FEATURE_NET").is_some()
+        && env::var_os("CARGO_FEATURE_TEE").is_none()
+        && env::var_os("CARGO_FEATURE_AWS_NITRO").is_none()
+    {
+        println!("cargo:rustc-cfg=native_device_driver");
+    }
     if target_os == "macos" {
         println!("cargo:rustc-link-lib=framework=Hypervisor");
     }

@@ -557,6 +557,7 @@ impl ValidatedRamLayout {
         Ok(())
     }
 
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     pub(crate) fn arch_info(&self) -> Result<ArchMemoryInfo, RamImageError> {
         self.validate_native()?;
         // Schema 1 has no device SHM. HVF selects its IPA width from the last mapped byte.

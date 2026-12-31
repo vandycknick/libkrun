@@ -1,13 +1,17 @@
 use crate::vmm::execution::kvm::{
-    CpuidEntry, KvmCpuState, KvmCpuTimePlan, KvmVmState, MAX_MSRS, MAX_XSAVE, MsrDescriptor,
-    MsrValue, PitChannel, Segment, X86CpuState, X86Special, X86VmState, XstateComponent,
-    common_tsc_offset, lapic_u32,
+    CpuidEntry, KvmCpuState, KvmCpuTimePlan, MAX_MSRS, MAX_XSAVE, MsrDescriptor, MsrValue, Segment,
+    X86CpuState, X86Special, XstateComponent,
 };
-use crate::vmm::linux::execution::{CpuCaptureConfig, validate_native};
+use crate::vmm::linux::execution::CpuCaptureConfig;
+#[cfg(not(feature = "tee"))]
+use crate::vmm::linux::execution::validate_native;
+#[cfg(not(feature = "tee"))]
 use arch::guest_memory::NativeEffectsPermit;
 use arch::x86_state::{CpuFeatures, MsrClass};
 use kvm_bindings::*;
-use kvm_ioctls::{VcpuFd, VmFd};
+use kvm_ioctls::VcpuFd;
+#[cfg(not(feature = "tee"))]
+use kvm_ioctls::VmFd;
 use vmm_sys_util::ioctl::{ioctl_with_mut_ref, ioctl_with_ref};
 use vmm_sys_util::{ioctl_ior_nr, ioctl_iow_nr};
 
@@ -902,7 +906,11 @@ pub(crate) fn prepare_cpu_time(
     Ok(())
 }
 
-use crate::vmm::execution::kvm::KvmCaptureProfile;
+#[cfg(not(feature = "tee"))]
+use crate::vmm::execution::kvm::{
+    KvmCaptureProfile, KvmVmState, PitChannel, X86VmState, common_tsc_offset, lapic_u32,
+};
+#[cfg(not(feature = "tee"))]
 fn host_clock_profile() -> Result<(String, u8), String> {
     let disabled = |path: &str| -> Result<(), String> {
         let value = std::fs::read_to_string(path)
@@ -932,6 +940,7 @@ fn host_clock_profile() -> Result<(String, u8), String> {
     }
     Ok((kernel.to_owned(), mode))
 }
+#[cfg(not(feature = "tee"))]
 fn admit_host_clock(s: &X86VmState) -> Result<(), String> {
     let (kernel, mode) = host_clock_profile()?;
     if kernel != s.host_kernel || mode != s.host_mode {
@@ -939,6 +948,7 @@ fn admit_host_clock(s: &X86VmState) -> Result<(), String> {
     }
     Ok(())
 }
+#[cfg(not(feature = "tee"))]
 fn irqchip(fd: &VmFd, id: u32) -> Result<kvm_irqchip, String> {
     let mut chip = kvm_irqchip {
         chip_id: id,
@@ -948,6 +958,7 @@ fn irqchip(fd: &VmFd, id: u32) -> Result<kvm_irqchip, String> {
         .map_err(|e| native_error("GET_IRQCHIP", e))?;
     Ok(chip)
 }
+#[cfg(not(feature = "tee"))]
 fn pic(p: kvm_pic_state) -> [u8; 16] {
     [
         p.last_irr,
@@ -968,6 +979,7 @@ fn pic(p: kvm_pic_state) -> [u8; 16] {
         p.elcr_mask,
     ]
 }
+#[cfg(not(feature = "tee"))]
 fn native_pic(v: [u8; 16]) -> kvm_pic_state {
     kvm_pic_state {
         last_irr: v[0],
@@ -988,6 +1000,7 @@ fn native_pic(v: [u8; 16]) -> kvm_pic_state {
         elcr_mask: v[15],
     }
 }
+#[cfg(not(feature = "tee"))]
 fn pit_channel(c: kvm_pit_channel_state) -> PitChannel {
     PitChannel {
         count: c.count,
@@ -1007,6 +1020,7 @@ fn pit_channel(c: kvm_pit_channel_state) -> PitChannel {
         count_load_time: c.count_load_time as u64,
     }
 }
+#[cfg(not(feature = "tee"))]
 fn native_pit(s: &X86VmState) -> kvm_pit_state2 {
     kvm_pit_state2 {
         channels: std::array::from_fn(|i| {
@@ -1040,6 +1054,7 @@ fn observed_write(writes: &ControllerWrites, index: usize) {
     writes[index].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
+#[cfg(not(feature = "tee"))]
 pub(crate) fn capture_vm(
     fd: &VmFd,
     profile: &KvmCaptureProfile,
@@ -1136,6 +1151,7 @@ pub(crate) fn capture_vm(
     state.validate()?;
     Ok(state)
 }
+#[cfg(not(feature = "tee"))]
 fn install_controllers(
     fd: &VmFd,
     s: &X86VmState,
@@ -1175,6 +1191,7 @@ fn install_controllers(
     observed_write(writes, 2);
     Ok(())
 }
+#[cfg(not(feature = "tee"))]
 pub(crate) fn install_vm(
     fd: &VmFd,
     state: &KvmVmState,
@@ -1200,6 +1217,7 @@ pub(crate) fn install_vm(
         writes,
     )
 }
+#[cfg(not(feature = "tee"))]
 pub(crate) fn prepare_vm_time(
     fd: &VmFd,
     state: &KvmVmState,

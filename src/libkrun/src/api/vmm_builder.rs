@@ -1,10 +1,4 @@
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    feature = "blk",
-    feature = "net",
-    not(any(feature = "tee", feature = "aws-nitro"))
-))]
+#[cfg(native_device_driver)]
 #[doc(hidden)]
 pub mod native_device_probe;
 #[cfg(all(
@@ -791,9 +785,11 @@ fn build_vm(
     )
     .map_err(configuration_error)?;
 
+    #[cfg(any(windows, feature = "tee"))]
+    let StartedVm::Queued(inner) = inner;
+    #[cfg(all(unix, not(feature = "tee")))]
     let inner = match inner {
         StartedVm::Queued(vm) => vm,
-        #[cfg(all(unix, not(feature = "tee")))]
         StartedVm::Managed(vmm) => {
             return Ok(Built::Managed(crate::api::managed::Vmm {
                 vmm,

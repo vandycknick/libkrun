@@ -237,6 +237,7 @@ impl ValidatedExecution {
         &self.envelope
     }
 
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     pub(crate) fn validate(
         envelope: ExecutionEnvelope,
         expected: &StateBinding,

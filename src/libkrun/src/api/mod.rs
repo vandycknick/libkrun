@@ -23,13 +23,7 @@ pub mod native_control_probe;
     not(feature = "tee")
 ))]
 pub mod native_execution_probe;
-#[cfg(all(
-    target_os = "linux",
-    target_arch = "x86_64",
-    feature = "blk",
-    feature = "net",
-    not(any(feature = "tee", feature = "aws-nitro"))
-))]
+#[cfg(native_device_driver)]
 #[doc(hidden)]
 pub use crate::api::vmm_builder::native_device_probe;
 pub(crate) mod payload;

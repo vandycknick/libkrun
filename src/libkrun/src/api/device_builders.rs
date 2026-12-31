@@ -28,7 +28,7 @@ use crate::vmm::builder::attach_pci_device;
 use crate::vmm::builder::{attach_mmio_device, setup_terminal_raw_mode};
 #[cfg(any(feature = "gpu", feature = "vhost-user"))]
 use devices::display::MAX_DISPLAYS;
-#[cfg(any(feature = "gpu", all(feature = "vhost-user", target_os = "linux")))]
+#[cfg(feature = "gpu")]
 use devices::display::NoopDisplayBackend;
 use devices::legacy::IrqChip;
 #[cfg(all(feature = "gpu", target_os = "linux"))]
@@ -76,7 +76,7 @@ pub struct DeviceRequirements {
     /// Requires owned VM control and a finalized memory policy.
     #[cfg(unix)]
     pub(crate) managed_only: bool,
-    #[cfg(unix)]
+    #[cfg(all(unix, not(feature = "tee")))]
     pub(crate) untracked_only: bool,
     pub fs_tag: Option<String>,
     /// Size of shared memory (DAX) window needed, if any.
@@ -3132,6 +3132,7 @@ pub(crate) struct GenerationBinding {
 
 #[cfg(unix)]
 impl GenerationBinding {
+    #[cfg(not(feature = "tee"))]
     pub(crate) fn bind(&self, vmm: &Vmm) -> Result<(), String> {
         use devices::virtio::generation::{DEVICE_ID, DEVICE_TYPE};
         let interrupt = vmm
@@ -3146,10 +3147,12 @@ impl GenerationBinding {
         })
     }
 
+    #[cfg(not(feature = "tee"))]
     pub(crate) fn new(inner: Arc<Mutex<devices::virtio::generation::Generation>>) -> Self {
         Self { inner }
     }
 
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     pub(crate) fn matches(&self, resource: &Arc<Mutex<dyn VirtioDevice>>) -> bool {
         Arc::as_ptr(&self.inner) as *const () == Arc::as_ptr(resource) as *const ()
     }

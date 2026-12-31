@@ -1,17 +1,27 @@
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 use std::sync::{Arc, Mutex};
 
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 use devices::legacy::Serial;
-use devices::virtio::{MmioTransportState, VirtioDevice};
+use devices::virtio::MmioTransportState;
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
+use devices::virtio::VirtioDevice;
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 use utils::eventfd::EventFd;
 
 use crate::vmm::device_manager::quiescence::AttachmentIdentity;
 use crate::vmm::execution::StateBinding;
 
+#[cfg(any(test, not(feature = "tee")))]
 const DEVICE_MAGIC: &[u8; 8] = b"KRUNDEVS";
+#[cfg(any(test, not(feature = "tee")))]
 const DEVICE_STATE_SCHEMA: u16 = 1;
+#[cfg(any(test, not(feature = "tee")))]
 const MAX_DEVICE_BYTES: usize = 32 * 1024 * 1024;
+#[cfg(any(test, not(feature = "tee")))]
 const MAX_DEVICE_PAYLOAD: usize = 262144;
 
+#[cfg(any(test, not(feature = "tee")))]
 fn payload_limit(device_type: u32) -> Result<usize, utils::state::Error> {
     match device_type {
         1 => Ok(131072),
@@ -41,10 +51,12 @@ pub(crate) struct DeviceEnvelope {
     pub records: Vec<DeviceRecord>,
 }
 
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 pub(crate) struct ValidatedDevices {
     envelope: DeviceEnvelope,
 }
 
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 impl ValidatedDevices {
     pub(crate) fn into_envelope(self) -> DeviceEnvelope {
         self.envelope
@@ -71,6 +83,7 @@ impl ValidatedDevices {
         Ok(Self { envelope })
     }
 
+    #[cfg(native_device_driver)]
     pub fn prepare(
         self,
         devices: Vec<RestoreDeviceBinding>,
@@ -93,6 +106,7 @@ impl ValidatedDevices {
     }
 }
 
+#[cfg(any(test, not(feature = "tee")))]
 impl DeviceEnvelope {
     pub fn validate(&self) -> Result<(), utils::state::Error> {
         use utils::state::Error;
@@ -203,6 +217,7 @@ impl DeviceEnvelope {
         Ok(writer.finish())
     }
 
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     pub fn decode(bytes: &[u8]) -> Result<Self, utils::state::Error> {
         use utils::state::{Error, Reader};
         if bytes.len() > MAX_DEVICE_BYTES {
@@ -274,6 +289,7 @@ impl DeviceEnvelope {
     }
 }
 
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 pub(crate) struct RestoreDeviceBinding {
     pub identity: AttachmentIdentity,
     pub state: MmioTransportState,
@@ -283,6 +299,7 @@ pub(crate) struct RestoreDeviceBinding {
     pub generation_binding: Option<crate::api::device_builders::GenerationBinding>,
 }
 
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 pub(crate) struct PreparedDeviceInstall {
     pub binding: StateBinding,
     pub devices: Vec<RestoreDeviceBinding>,
@@ -301,6 +318,7 @@ pub(crate) struct PreparedDeviceInstall {
     pub diagnostic_install_ack_hold: Option<u8>,
 }
 
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 impl PreparedDeviceInstall {
     pub fn validate_memory(
         &self,

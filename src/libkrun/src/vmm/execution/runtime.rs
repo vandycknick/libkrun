@@ -25,10 +25,11 @@ use crate::vmm::control::{BarrierKey, BarrierRequest, RequestId};
     )
 ))]
 use crate::vmm::execution::{CpuExecutionInput, CpuIdentity};
-use crate::vmm::execution::{
-    CpuExecutionState, CpuTimePlan, ExecutionEnvelope, StateBinding, VmExecutionState,
-};
+#[cfg(any(test, not(feature = "tee")))]
+use crate::vmm::execution::{CpuExecutionState, VmExecutionState};
+use crate::vmm::execution::{CpuTimePlan, ExecutionEnvelope, StateBinding};
 use crate::vmm::managed::ManagedVmm;
+#[cfg(any(test, not(feature = "tee")))]
 use devices::legacy::state::LegacyState;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -37,15 +38,22 @@ pub use crate::vmm::linux::execution::KvmCaptureProfile;
 #[derive(Clone)]
 pub(crate) struct RetainedCut {
     pub key: BarrierKey,
+    #[cfg(any(test, not(feature = "tee")))]
     pub vm: VmExecutionState,
+    #[cfg(any(test, not(feature = "tee")))]
     pub cpus: Vec<CpuExecutionState>,
+    #[cfg(any(test, not(feature = "tee")))]
     pub legacy: Vec<LegacyState>,
 }
 
 struct PendingCut {
+    #[cfg(any(test, not(feature = "tee")))]
     key: BarrierKey,
+    #[cfg(any(test, not(feature = "tee")))]
     vm: Option<VmExecutionState>,
+    #[cfg(any(test, not(feature = "tee")))]
     legacy: Vec<LegacyState>,
+    #[cfg(any(test, not(feature = "tee")))]
     cpu_dispatched: bool,
 }
 
@@ -57,6 +65,7 @@ pub struct TimePreparation {
 }
 
 impl TimePreparation {
+    #[cfg(any(test, not(feature = "tee")))]
     fn admits(&self, barrier: BarrierRequest) -> bool {
         self.key == barrier.key
             && self.deadline == barrier.deadline
@@ -79,6 +88,7 @@ pub(crate) struct ExecutionOwner {
 }
 
 impl ExecutionOwner {
+    #[cfg(any(test, not(feature = "tee")))]
     pub(crate) fn captured_envelope(&self) -> Option<&Arc<ExecutionEnvelope>> {
         self.envelope.as_ref()
     }
@@ -95,6 +105,7 @@ impl ExecutionOwner {
         self.pending.is_some() || self.retained.is_some()
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     fn retire_unmodified_vm_refusal(&mut self, key: BarrierKey, vm_fence_started: bool) -> bool {
         if !vm_fence_started
             && self.retained.is_none()
@@ -781,6 +792,7 @@ impl ManagedVmm {
         self.core.vm.finish_execution_release();
     }
 
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     pub(crate) fn wait_execution_command(&mut self, barrier: BarrierRequest) -> Result<(), String> {
         loop {
             match self.control.cpus.poll(&mut self.core.vcpus_handles) {
@@ -801,6 +813,7 @@ impl ManagedVmm {
         }
     }
 
+    #[cfg(any(native_device_driver, feature = "native-execution-probe"))]
     pub(crate) fn stop_execution_attempt(
         &mut self,
         request: RequestId,

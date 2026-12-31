@@ -1,12 +1,16 @@
 //! The managed owner is the only event subscriber for a snapshot-capable VM.
+#[cfg(any(test, not(feature = "tee")))]
 use crate::vmm::vstate::Vcpu;
-use crate::vmm::{Error, Result, Vmm, control, execution, memory};
+#[cfg(any(test, not(feature = "tee")))]
+use crate::vmm::{Error, Result};
+use crate::vmm::{Vmm, control, execution, memory};
 use devices::legacy::IrqChip;
-use polly::event_manager::{
-    BarrierGeneration, BarrierKey, BarrierRequest, EventManager, OperationId, Subscriber,
-};
+#[cfg(any(test, not(feature = "tee")))]
+use polly::event_manager::{BarrierGeneration, BarrierKey, BarrierRequest, OperationId};
+use polly::event_manager::{EventManager, Subscriber};
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
+#[cfg(any(test, not(feature = "tee")))]
 use std::time::{Duration, Instant};
 use utils::epoll::{EpollEvent, EventSet};
 
@@ -25,11 +29,13 @@ pub(crate) struct ManagedVmm {
 
 impl ManagedVmm {
     /// Starts the microVM vcpus.
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn start_vcpus(&mut self, vcpus: Vec<Vcpu>) -> Result<()> {
         self.start_vcpus_parked(vcpus)?;
         self.resume_vcpus()
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub(crate) fn start_vcpus_parked(&mut self, mut vcpus: Vec<Vcpu>) -> Result<()> {
         let vcpu_count = vcpus.len();
 
@@ -54,6 +60,7 @@ impl ManagedVmm {
 
     /// Bootstrap uses the same completion journal as later owner-loop control.
     /// Construction has no event loop yet and uses one absolute deadline.
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn resume_vcpus(&mut self) -> Result<()> {
         let deadline = Instant::now() + Duration::from_secs(1);
         let barrier = BarrierRequest {

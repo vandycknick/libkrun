@@ -3,7 +3,7 @@ use crate::vmm::execution::kvm::{KvmCpuState, KvmCpuTimePlan};
 use arch::guest_memory::{NativeEffectsPermit, TrackingMode};
 use kvm_ioctls::VcpuFd;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct KvmClockObservation {
     pub source: [u64; 4],
@@ -112,6 +112,7 @@ pub use crate::vmm::execution::kvm::KvmCaptureProfile;
 ))]
 pub(crate) use native::inspect_host_execution;
 #[cfg(target_arch = "x86_64")]
+#[cfg(not(feature = "tee"))]
 pub(crate) use native::{capture_vm, install_vm, prepare_vm_time};
 
 #[cfg(target_arch = "aarch64")]

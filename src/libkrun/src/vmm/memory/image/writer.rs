@@ -234,7 +234,7 @@ fn clone_baseline(_baseline: &File, _output: &File, _length: u64) -> io::Result<
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_arch = "x86_64"))]
 fn mark_chunks(chunks: &mut [u64], layout: &ValidatedRamLayout, mode: &RamWriteMode<'_>) {
     let mut mark = |start: u64, length: u64| {
         let first = start / RAM_IDENTITY_CHUNK_BYTES;

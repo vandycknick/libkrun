@@ -2577,6 +2577,7 @@ fn load_cmdline(vmm: &Vmm) -> std::result::Result<(), StartMicrovmError> {
 }
 
 #[cfg(all(target_os = "linux", not(feature = "tee")))]
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 pub(crate) fn setup_vm_tracked(
     domain: Arc<arch::guest_memory::MemoryDomain>,
     construction: &arch::guest_memory::ConstructionAuthority,

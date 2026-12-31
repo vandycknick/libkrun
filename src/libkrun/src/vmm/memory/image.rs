@@ -6,12 +6,15 @@ use std::os::unix::fs::{FileExt, MetadataExt};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 use arch::ArchMemoryInfo;
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
+use arch::guest_memory::{BackingKind, ConstructionAuthority, DomainControl};
 use arch::guest_memory::{
-    BackingKind, ConstructionAuthority, DirtyPageMap, DomainControl, MemoryCut, MemoryDomain,
-    MemoryError, TopologyGeneration, TrackingMode,
+    DirtyPageMap, MemoryCut, MemoryDomain, MemoryError, TopologyGeneration, TrackingMode,
 };
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 use vm_memory::{FileOffset, GuestAddress, GuestMemoryMmap, GuestRegionMmap, MmapRegion};
 
 use crate::vmm::control::BarrierKey;
@@ -706,6 +709,7 @@ pub fn seal_completed(
     Ok(image)
 }
 
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 pub struct RestoredRam {
     domain: Arc<MemoryDomain>,
     construction: ConstructionAuthority,
@@ -713,6 +717,7 @@ pub struct RestoredRam {
     baseline: Arc<AdmittedRamImage>,
     info: ArchMemoryInfo,
 }
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 type RestoredRamParts = (
     Arc<MemoryDomain>,
     ConstructionAuthority,
@@ -720,6 +725,7 @@ type RestoredRamParts = (
     Arc<AdmittedRamImage>,
     ArchMemoryInfo,
 );
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 impl RestoredRam {
     pub fn domain(&self) -> &Arc<MemoryDomain> {
         &self.domain
@@ -742,6 +748,7 @@ impl RestoredRam {
     }
 }
 
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 pub fn map_restore_ram(
     image: Arc<AdmittedRamImage>,
     execution: &ValidatedExecution,

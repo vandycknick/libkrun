@@ -10,10 +10,13 @@ use std::time::Instant;
 
 use devices::DeviceType;
 use devices::virtio::MmioTransport;
-use devices::virtio::block::{DiskGenerationSettlement, DiskGenerationToken, DiskTrackingReceipt};
+#[cfg(any(test, not(feature = "tee")))]
+use devices::virtio::block::DiskTrackingReceipt;
+use devices::virtio::block::{DiskGenerationSettlement, DiskGenerationToken};
 use devices::virtio::lifecycle::{LifecycleError, LifecycleSnapshot, ProviderFault, ProviderStage};
 use polly::event_manager::{BarrierKey, BarrierRequest};
 
+#[cfg(any(test, not(feature = "tee")))]
 use devices::legacy::state::{LegacyPayload, LegacyState};
 type LiveDevice = (
     AttachmentIdentity,
@@ -96,6 +99,7 @@ impl LegacyHandle {
         }
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn capture(&self) -> Result<LegacyPayload, String> {
         match self {
             #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -120,7 +124,7 @@ impl LegacyHandle {
                 }
                 #[cfg(target_arch = "riscv64")]
                 {
-                    let _ = device;
+                    drop(device);
                     Err("riscv execution state unsupported".into())
                 }
             }
@@ -155,6 +159,7 @@ impl LegacyHandle {
     }
 
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn install(&self, payload: &LegacyPayload) -> Result<(), String> {
         let result = match (self, payload) {
             #[cfg(target_arch = "x86_64")]
@@ -319,6 +324,7 @@ pub struct DeviceQuiescence {
     /// Original cut authority while a bounded resume begin is still progressing.
     resume_fenced: Option<BarrierKey>,
     transition: Transition,
+    #[cfg(any(test, not(feature = "tee")))]
     disk_freeze_rollback: Mutex<Vec<(usize, DiskGenerationToken)>>,
 }
 
@@ -332,6 +338,7 @@ impl Default for DeviceQuiescence {
             request: None,
             resume_fenced: None,
             transition: Transition::Quiesce,
+            #[cfg(any(test, not(feature = "tee")))]
             disk_freeze_rollback: Mutex::new(Vec::new()),
         }
     }
@@ -342,6 +349,7 @@ impl DeviceQuiescence {
         self.request
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn legacy_attachments(&self) -> Vec<LegacyAttachment> {
         self.legacy
             .iter()
@@ -349,6 +357,7 @@ impl DeviceQuiescence {
             .collect()
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn has_transports(&self) -> bool {
         !self.attachments.is_empty()
     }
@@ -366,6 +375,7 @@ impl DeviceQuiescence {
             .collect()
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub(crate) fn has_attachment_conflict(&self, device_type: u32, configured_id: &str) -> bool {
         self.attachments.iter().any(|entry| {
             entry.identity.device_type == DeviceType::Virtio(device_type)
@@ -373,6 +383,7 @@ impl DeviceQuiescence {
         })
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub(crate) fn interrupt_binding(
         &self,
         device_type: u32,
@@ -395,6 +406,7 @@ impl DeviceQuiescence {
         Ok(transport.interrupt_transport().clone())
     }
 
+    #[cfg(native_device_driver)]
     pub fn lifecycle_snapshots(
         &self,
     ) -> Result<Vec<(AttachmentIdentity, LifecycleSnapshot)>, ManagerError> {
@@ -448,6 +460,7 @@ impl DeviceQuiescence {
             .map_err(|fault| self.error(Some(index), ManagerFault::Provider(fault)))
     }
 
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     pub fn prepare_restore(
         &mut self,
         request: BarrierRequest,
@@ -478,6 +491,7 @@ impl DeviceQuiescence {
         Ok(())
     }
 
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     pub fn register_legacy_events(
         &self,
         events: &mut polly::event_manager::EventManager,
@@ -501,6 +515,7 @@ impl DeviceQuiescence {
         Ok(())
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn freeze_disk_tracking(
         &self,
         key: BarrierKey,
@@ -598,6 +613,7 @@ impl DeviceQuiescence {
             .map_err(|error| format!("disk settlement: {error:?}"))
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn flush_for_capture(&self, key: BarrierKey) -> Result<(), ManagerError> {
         if !self.fully_quiesced(key)? {
             return Err(self.error(None, ManagerFault::InvalidTransition));
@@ -613,6 +629,7 @@ impl DeviceQuiescence {
         Ok(())
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn capture_devices(
         &self,
         key: BarrierKey,
@@ -648,6 +665,7 @@ impl DeviceQuiescence {
         });
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn capture_legacy(&self) -> Result<Vec<LegacyState>, String> {
         // Schema 1 predates the ACPI sleep registers. Only their reset state is implicit.
         #[cfg(target_arch = "x86_64")]
@@ -687,6 +705,7 @@ impl DeviceQuiescence {
         Ok(states)
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn install_legacy(&self, states: &[LegacyState]) -> Result<(), String> {
         let expected = self.capture_legacy()?;
         if expected.len() != states.len()

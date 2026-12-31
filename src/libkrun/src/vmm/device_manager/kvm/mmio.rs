@@ -293,6 +293,7 @@ impl MMIODeviceManager {
             .map_err(|error| error.to_string())
     }
 
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn execution_irq_routes(
         &self,
     ) -> std::result::Result<Vec<crate::vmm::execution::IrqRouteIdentity>, String> {
@@ -314,6 +315,7 @@ impl MMIODeviceManager {
         Ok(routes)
     }
 
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     pub fn set_restore_position(&mut self, address: u64, irq: u32) -> Result<()> {
         if self.route_request.is_some() {
             return Err(Error::BarrierActive);
@@ -324,6 +326,7 @@ impl MMIODeviceManager {
         Ok(())
     }
 
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     pub(crate) fn validate_restore_position(address: u64, irq: u32, last_irq: u32) -> Result<()> {
         if irq < arch::IRQ_BASE
             || irq > last_irq
@@ -336,6 +339,7 @@ impl MMIODeviceManager {
         Ok(())
     }
 
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     pub fn register_restored_irq(
         &mut self,
         vm: &VmFd,

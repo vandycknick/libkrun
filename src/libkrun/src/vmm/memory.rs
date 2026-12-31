@@ -12,12 +12,13 @@ use crate::vmm::memory::image::{
     RamIdentityAnchor, RamIdentityGeneration, RamIdentityPolicy, RamImageError, RamImageFailure,
     RamInputAuthority, RamIoScratch, RamOutputFiles, RamWriteMode, ValidatedRamLayout,
 };
+#[cfg(any(test, not(feature = "tee")))]
+use arch::guest_memory::ConstructionAuthority;
 #[cfg(not(feature = "tee"))]
 use arch::guest_memory::DirtyEffect;
 use arch::guest_memory::{
-    ClosingMemory, ConstructionAuthority, CpuTrackingEpoch, DirtyFailure, DirtyPageMap,
-    DomainControl, DrainedMemory, MemoryCut, MemoryError, NativeEffectsPermit, TopologyGeneration,
-    TrackingMode,
+    ClosingMemory, CpuTrackingEpoch, DirtyFailure, DirtyPageMap, DomainControl, DrainedMemory,
+    MemoryCut, MemoryError, NativeEffectsPermit, TopologyGeneration, TrackingMode,
 };
 
 pub mod image;
@@ -60,7 +61,7 @@ impl AttemptId {
     pub fn sequence(&self) -> u64 {
         self.sequence
     }
-    #[cfg(test)]
+    #[cfg(all(test, target_arch = "x86_64"))]
     pub(crate) fn for_test() -> Self {
         Self {
             tracker: TrackerIdentity(Arc::new(())),
@@ -197,6 +198,7 @@ pub struct RestoreInstallationEvidence {
 
 pub struct MemoryCoordinator {
     pub(crate) control: DomainControl,
+    #[cfg(any(test, not(feature = "tee")))]
     pub(crate) construction: Option<ConstructionAuthority>,
     pending: Option<DirtyPageMap>,
     identity_dirty: Option<DirtyPageMap>,
@@ -312,6 +314,7 @@ impl MemoryCoordinator {
         }
         Ok(false)
     }
+    #[cfg(any(test, not(feature = "tee")))]
     pub fn new(control: DomainControl, construction: ConstructionAuthority) -> Self {
         Self {
             control,
@@ -338,6 +341,7 @@ impl MemoryCoordinator {
             restore_installation: None,
         }
     }
+    #[cfg(any(test, not(feature = "tee")))]
     pub(crate) fn finish_untracked(&mut self) -> Result<(), MemoryError> {
         self.control
             .finish_untracked(self.construction.take().ok_or(MemoryError::State)?)
@@ -351,6 +355,7 @@ impl MemoryCoordinator {
         Ok(())
     }
     #[cfg(not(feature = "tee"))]
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     pub(crate) fn seed_restored(
         &mut self,
         image: Arc<AdmittedRamImage>,
@@ -428,6 +433,7 @@ impl MemoryCoordinator {
             }
         }
     }
+    #[cfg(any(test, not(feature = "tee")))]
     pub(crate) fn native(&self) -> Result<Arc<NativeEffectsPermit>, String> {
         self.native
             .clone()
@@ -835,6 +841,7 @@ impl ManagedVmm {
         let _ = self.memory.layout.set(layout.clone());
         Ok(self.memory.layout.get().cloned().unwrap_or(layout))
     }
+    #[cfg(native_device_driver)]
     pub(crate) fn baseline_token(&self) -> Option<BaselineToken> {
         self.memory.baseline_token()
     }
@@ -1023,6 +1030,7 @@ impl ManagedVmm {
             .as_ref()
             .ok_or(CaptureError::Memory(MemoryError::State))
     }
+    #[cfg(native_device_driver)]
     pub fn memory_dirty_pages(&self, token: &PauseToken) -> Result<&DirtyPageMap, String> {
         self.paused_memory_key(token)
             .map_err(|error| error.to_string())?;
@@ -1031,6 +1039,7 @@ impl ManagedVmm {
             .as_ref()
             .ok_or("memory tracking disabled".into())
     }
+    #[cfg(any(test, not(feature = "tee")))]
     pub(crate) fn finalize_source_memory(
         &mut self,
         structural_lane: bool,

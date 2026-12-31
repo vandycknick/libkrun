@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 #[cfg(feature = "native-device-probe")]
 use crate::vmm::linux::vstate::CpuDirtyRecoveryObservation;
+#[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
 use crate::vmm::linux::vstate::VmFdOwner;
 use arch::guest_memory::{
     ConstructionAuthority, CpuHarvest, CpuTrackingEpoch, DirtyEffect, DirtyFailure, DirtyLocation,
@@ -272,6 +273,7 @@ impl KvmMemory {
         Ok(())
     }
 
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     fn prepare_tracked(
         &mut self,
         domain: &Arc<MemoryDomain>,
@@ -324,6 +326,7 @@ impl KvmMemory {
         Ok((epoch, slots))
     }
 
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
     pub(crate) fn initialize_tracked(
         &mut self,
         fd: &VmFdOwner,
