@@ -1561,6 +1561,135 @@ then rebuild the native driver/guest fixture through the existing Makefile
 lane and run the full native lane with these retained readiness artifacts.
 Implementation agents have not run checks or granted runtime qualification.
 
+
+### Native memory-domain dirty coverage
+
+The focused `--memory-dirty` mode uses the ordinary-kernel provider workload
+and final whole-machine paused cuts. It is standalone verification, not a
+Cargo hypervisor test or a public RAM capture API. Build the existing register
+fixture as described above, then run from the native checkout:
+
+```sh
+make BLK=1 NET=1 native-device-witness-probe
+cc -O2 -pthread -static \
+  -o target/native-device-inputs/native-device-linux \
+  src/libkrun/examples/native_device_linux.c
+python3 -m unittest discover \
+  -s src/libkrun/examples -p 'native_memory_controller.py'
+python3 src/libkrun/examples/native_device_controller.py \
+  --memory-dirty \
+  --probe target/debug/examples/native-device-probe \
+  --netd "$NETD_BIN" \
+  --guest-init target/native-device-inputs/native-device-linux \
+  --register-fixture target/native-device-inputs/native-execution-linux \
+  --kernel "$KERNEL_PATH" \
+  --evidence "$EVIDENCE_DIR"
+```
+
+`NETD_BIN` and `KERNEL_PATH` name actual executable/kernel inputs. Keep the
+kernel's actual emitted `.config` beside `KERNEL_PATH`; a kernel without
+`/proc/modules` requires that configuration to establish `CONFIG_MODULES=n`.
+The kernel's embedded IKCONFIG is also an authoritative source of those exact
+configuration bytes. Do not substitute an assumed configuration fragment.
+The evidence parent must already exist. `EVIDENCE_DIR` must be a new directory
+with at least 8 GiB available on its filesystem. The guest needs `vmsplice`
+and PID1 pagemap PFN visibility. Two
+guest-owned anonymous pages are mlocked and retained by an undrained real
+pipe; their observed physical addresses must remain stable. One page is
+changed only by the explicit host write, the other by the nonce-correlated
+guest CPU command.
+
+Each capture retains `memory-dirty.bitmap` in dense little-endian u64 form
+and `memory-dirty.json` with its actual granule, packed region geometry,
+page population and pause generation. The controller scans complete RAM
+cuts as an independent oracle and rejects changed pages missing from the
+harvested union. It also compares repeated frozen cuts, retains actual
+provider progress, and requires acknowledged stop plus process reaping.
+
+Host-writer attribution requires the existing active host bitmap to be
+clean before the production `RuntimeGuestMemory::write_slice` and dirty
+afterward, with byte-exact readback. The dedicated CPU page must remain
+clean in that host bitmap around the guest store. A bit already present in
+the cumulative union is not evidence of a new host mark.
+
+This mode does not accept or clear a baseline. CPU re-dirty after accepted
+generation clearing, incremental-versus-full image equivalence, file-private
+sharing and restored reclaim qualification require the later RAM-image
+gates. Source and binary hashes are retained separately, not presented as a
+reproducible-build attestation. No capability is granted by this mode.
+Preserve text reports, manifests and required inputs before removing
+successful generated RAM/disk payloads; retain failed samples for diagnosis.
+
+Linux capture-tracked source VMs mark reported ranges dirty before anonymous
+`MADV_DONTNEED`. Restored file-private RAM instead uses fixed anonymous private
+replacement mappings, so freed pages read zero without changing the RAM file.
+Reporting acknowledgements alone do not establish discarded bytes or measured
+host-memory return. macOS tracked and restored reclaim remains inhibited.
+
+Pause admission performs read-only device preflight before checking the
+construction-time memory tracking mode. An unsupported attached provider
+therefore retains its named refusal instead of being masked by the resulting
+untracked-memory policy; neither check starts pause effects.
+
+### Sparse RAM images and accepted generations
+
+`--memory-incremental` exercises the production RAM writer and accepted-baseline
+ledger in an ordinary-kernel KVM guest. It is an explicitly invoked diagnostic,
+not a Cargo test or a public live-operation qualification record:
+
+```sh
+make BLK=1 NET=1 native-device-witness-probe native-execution-probe
+cc -O2 -pthread -static -o target/native-device-inputs/native-device-linux \
+  src/libkrun/examples/native_device_linux.c
+python3 src/libkrun/examples/native_device_controller.py \
+  --memory-incremental \
+  --probe target/debug/examples/native-device-probe \
+  --netd "$NETD_BIN" \
+  --guest-init target/native-device-inputs/native-device-linux \
+  --register-fixture target/native-device-inputs/native-execution-linux \
+  --kernel "$KERNEL_PATH" --evidence "$EVIDENCE_DIR"
+```
+
+Use the real register fixture and emitted kernel configuration described above.
+The evidence parent must exist; the selected evidence directory must be new.
+This mode requires 24 GiB of available storage for its bounded retained outputs.
+It does not rebuild inputs or remove failed samples.
+
+Each successful output is one complete sparse RAM file plus a bounded canonical
+layout, not a delta chain. The caller authenticates the layout and resolved
+8 MiB-chunk stream identity before native acceptance. Caller file reads are
+recorded separately from the writer's live-RAM reads. File descriptors, exact
+completion receipts, layout geometry and execution binding are validated;
+a pathname or matching length is not acceptance authority.
+Native execution, device, RAM and layout capture writers close without file
+or directory synchronization. Their output APIs have no durability flag.
+The controller owns checkpoint publication durability or each fork child's
+background barrier, independently of coherent native capture completion.
+The consuming restore boundary checks the exact execution state binding again:
+RAM mapped for one capture cannot be paired with another execution envelope
+merely because their memory geometry matches.
+
+The probe compares full and incremental outputs at the same stopped cut,
+including nonzero changes and explicit zero updates. An outstanding attempt
+blocks resume until exact acceptance or explicit abandonment. Abandonment and
+output failure preserve pending dirty coverage. A real invalid dirty-log
+destination exercises `KVM_GET_DIRTY_LOG` failure, retained failed state,
+all-slot re-establishment, required full capture and later incremental capture.
+Receipt acceptance alone cannot repair failed tracking.
+
+Fresh child workers restore the authenticated file through private mappings,
+arm child-local tracking before execution/device installation, and recapture
+installation changes without an initial RAM scan. The CPU-only controller also
+uses the authenticated RAM-image path for its partial-install check and three
+fresh restore generations.
+
+`memory-incremental-report.json` retains comparisons, actual native I/O
+accounting, failure/recovery records, child results and process-reaping evidence.
+A successful report proves only its exercised accepted-generation behavior.
+Physical-sharing measurements, pressure/lifetime checks and restored-reclaim
+qualification are separate gates. Linux tracks successful discards in the host
+dirty bitmap; macOS tracked and restored reclaim remains disabled.
+
 ## Production Rust capture and restore API
 
 The Rust-only `libkrun::live` and `libkrun::live::restore` interfaces expose

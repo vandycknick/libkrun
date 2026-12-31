@@ -1026,11 +1026,18 @@ def main():
     parser.add_argument("--evidence", required=True, type=Path)
     parser.add_argument("--execution-completeness", action="store_true")
     parser.add_argument("--busy-devices", action="store_true")
+    parser.add_argument("--memory-dirty", action="store_true",
+                        help="standalone commit-7 cumulative CPU/host dirty coverage proof")
+    parser.add_argument("--memory-incremental", action="store_true",
+                        help="accepted-generation native RAM image and private restore proof")
     parser.add_argument("--witness-dir", type=Path)
     parser.add_argument("--device-pressure", type=Path)
     args = parser.parse_args()
     if args.execution_completeness != args.busy_devices:
         parser.error("closed production extension requires both --execution-completeness and --busy-devices")
+    memory_modes = (int(args.memory_dirty) + int(args.memory_incremental))
+    if memory_modes > 1 or (memory_modes and args.execution_completeness):
+        parser.error("memory proof modes are mutually exclusive with each other and execution-completeness")
     if args.netd is None:
         parser.error("supply actual netd with NETD_BIN or --netd")
     args.guest_init = args.guest_init or args.register_fixture.parent / "native-device-linux"
@@ -1097,7 +1104,15 @@ def main():
     report = {"schema": 1, "scope": "whole-machine-production", "native_pause": False, "pid": os.getpid(),
               "qualification_granted": False, "qualification_eligible": False}
     try:
-        if args.execution_completeness:
+        if args.memory_incremental:
+            from native_memory_controller import run_incremental
+            report["scope"] = "commit8-accepted-generations-memory-images"
+            report["memory"] = run_incremental(args, echo)
+        elif args.memory_dirty:
+            from native_memory_controller import run
+            report["scope"] = "commit7-cumulative-memory-dirty-observations"
+            report["memory"] = run(args, echo)
+        elif args.execution_completeness:
             from native_device_execution import run
             observations = run(args, Session, seal_cut, save, digest, echo)
             report["absolute_no_early_requirement"] = "not-gating"
