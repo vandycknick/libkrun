@@ -259,28 +259,22 @@ impl VirtioDevice for Vsock {
             return Err(ActivateError::BadActivate);
         }
 
-        if self.activate_evt.write(1).is_err() {
-            error!("Cannot write to activate_evt",);
-            return Err(ActivateError::BadActivate);
-        }
-
-        // Store queue events for event handling.
-        self.queue_events = queues.iter().map(|dq| dq.event.clone()).collect();
-
-        // Extract queues from DeviceQueues and wrap in Arc<Mutex<>>.
-        let mut queues_vec: Vec<VirtQueue> = queues.into_iter().map(|dq| dq.queue).collect();
-        // Note: EVQ (index 2) is currently unused, we just take it to maintain the vec.
-        let _evq = queues_vec.pop().unwrap();
-        let tx_queue = queues_vec.pop().unwrap();
-        let rx_queue = queues_vec.pop().unwrap();
-
-        self.queue_tx = Some(Arc::new(Mutex::new(tx_queue)));
-        self.queue_rx = Some(Arc::new(Mutex::new(rx_queue)));
-        self.muxer.activate(
-            mem.clone(),
-            self.queue_rx.clone().unwrap(),
-            interrupt.clone(),
-        );
+        let [rx, tx, event]: [_; 3] = queues.try_into().map_err(|_| ActivateError::BadActivate)?;
+        let queue_rx = Arc::new(Mutex::new(rx.queue));
+        self.muxer
+            .activate(
+                mem.clone(),
+                queue_rx.clone(),
+                interrupt.clone(),
+                &self.activate_evt,
+            )
+            .map_err(|error| {
+                error!("Cannot activate vsock muxer: {error}");
+                ActivateError::BadActivate
+            })?;
+        self.queue_events = vec![rx.event, tx.event, event.event];
+        self.queue_tx = Some(Arc::new(Mutex::new(tx.queue)));
+        self.queue_rx = Some(queue_rx);
 
         self.device_state = DeviceState::Activated(mem, interrupt);
 
