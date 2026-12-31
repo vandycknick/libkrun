@@ -31,6 +31,8 @@ pub mod lifecycle;
 pub mod linux_errno;
 mod memory;
 mod mmio;
+/// Balloon with memory-domain accounting and saved queue ownership.
+pub mod native_balloon;
 /// Unix control-channel transport. The upstream device handles TSI.
 #[cfg(unix)]
 pub mod native_vsock;

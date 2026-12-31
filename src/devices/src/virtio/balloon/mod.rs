@@ -19,8 +19,8 @@ use self::windows::FreePageReclaim;
 pub use self::defs::uapi::VIRTIO_ID_BALLOON as TYPE_BALLOON;
 pub use self::device::Balloon;
 
-mod defs {
-    use super::super::QueueConfig;
+pub(crate) mod defs {
+    use crate::virtio::QueueConfig;
 
     pub const BALLOON_DEV_ID: &str = "virtio_balloon";
     pub const NUM_QUEUES: usize = 5;

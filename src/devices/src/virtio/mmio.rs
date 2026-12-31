@@ -89,6 +89,11 @@ impl MmioTransportState {
                     crate::virtio::rng::device::RNG_STATE_MAGIC,
                     crate::virtio::rng::device::RNG_STATE_SCHEMA,
                 ),
+                #[cfg(not(feature = "tee"))]
+                TYPE_BALLOON => (
+                    crate::virtio::native_balloon::device::BALLOON_STATE_MAGIC,
+                    crate::virtio::native_balloon::device::BALLOON_STATE_SCHEMA,
+                ),
                 #[cfg(feature = "blk")]
                 TYPE_BLOCK => (
                     crate::virtio::block::device::BLOCK_STATE_MAGIC,

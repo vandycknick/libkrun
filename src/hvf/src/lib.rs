@@ -10,6 +10,9 @@
 #[allow(non_upper_case_globals)]
 #[allow(deref_nullptr)]
 pub mod bindings;
+mod discard;
+pub mod reclaim;
+pub mod remap;
 
 #[macro_use]
 extern crate log;
