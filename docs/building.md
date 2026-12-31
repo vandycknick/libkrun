@@ -30,6 +30,11 @@ TSI version from an arbitrary kernel image.
 
 ## Linux
 
+Keep the direct KVM dependencies on the same `vmm-sys-util` range as
+`kvm-bindings` and `kvm-ioctls`. FAM errors, eventfds and errno values cross
+crate boundaries. A consumer's lockfile can select 0.14 or 0.15. The optional
+vhost-user backend separately requires 0.15.
+
 ### Prerequisites
 
 - [libkrunfw](https://github.com/libkrun/libkrunfw) at runtime when using the bundled kernel.
