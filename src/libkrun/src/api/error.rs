@@ -289,7 +289,7 @@ impl VmControlError {
 }
 
 /// Error setting up libkrun's logger.
-#[cfg(feature = "ffi")]
+#[cfg(any(feature = "ffi", feature = "logging"))]
 #[derive(Debug, thiserror::Error)]
 #[cfg_attr(feature = "ffi", derive(ffier::FfiError))]
 #[non_exhaustive]

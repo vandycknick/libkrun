@@ -10,6 +10,7 @@ repository = "https://github.com/libkrun/libkrun"
 readme = "../../README.md"
 
 [features]
+logging = ["dep:env_logger"]
 native-control-probe = []
 native-execution-probe = []
 native-device-probe = ["native-execution-probe", "devices/native-device-probe"]
