@@ -12,6 +12,8 @@
 
 /// Handles setup and initialization of a `Vmm`.
 pub mod builder;
+#[cfg(unix)]
+pub mod control;
 pub(crate) mod device_manager;
 #[cfg(unix)]
 pub mod execution;
