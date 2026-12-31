@@ -169,6 +169,15 @@ impl InterruptHandler for MmioInterrupt {
 }
 
 impl InterruptTransport {
+    #[cfg(all(test, feature = "blk", target_os = "linux", target_arch = "x86_64"))]
+    pub(crate) fn with_completion_event(intc: IrqChip) -> (Self, EventFd) {
+        let interrupt = MmioInterrupt::new(intc, "block test".into()).unwrap();
+        (
+            interrupt.device_interrupt(),
+            interrupt.event().try_clone().unwrap(),
+        )
+    }
+
     pub fn new(intc: IrqChip, log_target: String) -> Result<Self, CreateMmioTransportError> {
         Ok(MmioInterrupt::new(intc, log_target)?.device_interrupt())
     }

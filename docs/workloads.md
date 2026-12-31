@@ -33,6 +33,14 @@ Boots standard operating system disk images (e.g. Fedora CoreOS, Ubuntu, Debian)
 
 ---
 
+## Block discard
+
+Successful virtio-block DISCARD and WRITE_ZEROES requests zero the whole
+requested range, including unaligned host blocks and the last sector.
+Logical length and capacity stay unchanged. Imago falls back to writing
+zeroes when hole punching is unavailable. Run the Raw-device regressions
+with `cargo test --locked -p krun-devices --features blk zero_range`.
+
 ## Direct Kernel Boot (External Kernel & Initramfs)
 
 Boots user-provided host kernel binaries and optional initramfs images directly, without using `libkrunfw`.
