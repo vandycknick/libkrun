@@ -10,9 +10,9 @@ use std::thread;
 #[cfg(windows)]
 use utils::windows::AsRawFd;
 
+use crate::virtio::RuntimeGuestMemory;
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use utils::eventfd::EventFd;
-use vm_memory::GuestMemoryMmap;
 
 use super::super::{FsError, Queue};
 use super::augment_fs::AugmentFs;
@@ -78,7 +78,7 @@ pub struct FsWorker {
     queues: Vec<Queue>,
     queue_evts: Vec<Arc<EventFd>>,
     interrupt: InterruptTransport,
-    mem: GuestMemoryMmap,
+    mem: RuntimeGuestMemory,
     allow_idmap: bool,
     shm_region: Option<DeviceShm>,
     server: Arc<FsServer>,
@@ -93,7 +93,7 @@ impl FsWorker {
         queues: Vec<Queue>,
         queue_evts: Vec<Arc<EventFd>>,
         interrupt: InterruptTransport,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         allow_idmap: bool,
         shm_region: Option<DeviceShm>,
         server: Arc<FsServer>,

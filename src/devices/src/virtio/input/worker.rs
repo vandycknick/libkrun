@@ -1,3 +1,4 @@
+use crate::virtio::RuntimeGuestMemory;
 use log::{debug, error};
 use std::io;
 use std::io::Read;
@@ -7,7 +8,7 @@ use std::thread::{self, JoinHandle};
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use utils::eventfd::EventFd;
 use virtio_bindings::virtio_input;
-use vm_memory::{ByteValued, GuestMemoryMmap};
+use vm_memory::ByteValued;
 
 use super::super::DeviceQueue;
 use crate::virtio::InterruptTransport;
@@ -34,7 +35,7 @@ pub struct InputWorker {
     event_q: DeviceQueue,  // Device -> Guest events
     status_q: DeviceQueue, // Guest -> Device events
     interrupt: InterruptTransport,
-    mem: GuestMemoryMmap,
+    mem: RuntimeGuestMemory,
     stop_fd: EventFd,
 }
 
@@ -43,7 +44,7 @@ impl InputWorker {
         event_q: DeviceQueue,
         status_q: DeviceQueue,
         interrupt: InterruptTransport,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         stop_fd: EventFd,
     ) -> Self {
         Self {

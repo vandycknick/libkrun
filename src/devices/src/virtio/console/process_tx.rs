@@ -2,13 +2,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::{io, thread};
 
-use vm_memory::{GuestMemoryBackend, GuestMemoryError, GuestMemoryMmap, GuestMemoryRegion};
+use crate::virtio::RuntimeGuestMemory;
+use vm_memory::GuestMemoryError;
 
 use crate::virtio::console::port_io::PortOutput;
 use crate::virtio::{DescriptorChain, InterruptTransport, Queue};
 
 pub(crate) fn process_tx(
-    mem: GuestMemoryMmap,
+    mem: RuntimeGuestMemory,
     mut queue: Queue,
     interrupt: InterruptTransport,
     output: Arc<Mutex<Box<dyn PortOutput + Send>>>,
@@ -59,7 +60,7 @@ pub(crate) fn process_tx(
 
 fn pop_head_blocking<'mem>(
     queue: &mut Queue,
-    mem: &'mem GuestMemoryMmap,
+    mem: &'mem RuntimeGuestMemory,
     interrupt: &InterruptTransport,
     stop: &AtomicBool,
 ) -> Option<DescriptorChain<'mem>> {
@@ -83,16 +84,10 @@ fn write_desc_to_output(
     output: &mut (dyn PortOutput + Send),
     interrupt: &InterruptTransport,
 ) -> Result<usize, GuestMemoryError> {
-    // TODO: Switch to using `get_slices()` with the next vm-memory
-    //       bump.
-    #[allow(deprecated)]
     desc.mem
-        .try_access(desc.len as usize, desc.addr, |_, len, addr, region| {
-            let src = region.get_slice(addr, len).unwrap();
+        .try_read_access(desc.len as usize, desc.addr, |_, _, _, src| {
             loop {
-                log::trace!("Tx {src:?}, write_volatile {len} bytes");
-                match output.write_volatile(&src) {
-                    // try_access seem to handle partial write for us (we will be invoked again with an offset)
+                match output.write_volatile(src) {
                     Ok(n) => break Ok(n),
                     // We can't return an error otherwise we would not know how many bytes were processed before WouldBlock
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {

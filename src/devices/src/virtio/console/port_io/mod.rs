@@ -1,7 +1,9 @@
+use crate::virtio::ReadView;
+#[cfg(unix)]
+use crate::virtio::WriteView;
 use log::Level;
 use std::io;
 use utils::eventfd::EventFd;
-use vm_memory::{VolatileSlice, WriteVolatile};
 
 #[cfg(unix)]
 mod unix;
@@ -15,7 +17,7 @@ pub use windows::*;
 
 pub trait PortInput {
     #[cfg(not(windows))]
-    fn read_volatile(&mut self, buf: &mut VolatileSlice) -> Result<usize, io::Error>;
+    fn read_volatile(&mut self, buf: WriteView<'_>) -> Result<usize, io::Error>;
 
     #[cfg(windows)]
     fn read_bytes(&mut self, buf: &mut [u8]) -> Result<usize, io::Error>;
@@ -24,7 +26,7 @@ pub trait PortInput {
 }
 
 pub trait PortOutput {
-    fn write_volatile(&mut self, buf: &VolatileSlice) -> Result<usize, io::Error>;
+    fn write_volatile(&mut self, buf: ReadView<'_>) -> Result<usize, io::Error>;
 
     fn wait_until_writable(&self);
 }
@@ -70,8 +72,11 @@ impl PortOutputLog {
 }
 
 impl PortOutput for PortOutputLog {
-    fn write_volatile(&mut self, buf: &VolatileSlice) -> Result<usize, io::Error> {
-        self.buf.write_volatile(buf).map_err(io::Error::other)?;
+    fn write_volatile(&mut self, buf: ReadView<'_>) -> Result<usize, io::Error> {
+        let offset = self.buf.len();
+        self.buf.resize(offset + buf.len(), 0);
+        buf.read_slice(&mut self.buf[offset..], 0)
+            .map_err(io::Error::other)?;
 
         let mut start = 0;
         for (i, ch) in self.buf.iter().cloned().enumerate() {

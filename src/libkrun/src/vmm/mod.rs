@@ -162,6 +162,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub struct Vmm {
     // Guest VM core resources.
     pub(crate) guest_memory: GuestMemoryMmap,
+    pub(crate) runtime_memory: devices::virtio::RuntimeGuestMemory,
     pub(crate) arch_memory_info: ArchMemoryInfo,
 
     pub(crate) kernel_cmdline: KernelCmdline,

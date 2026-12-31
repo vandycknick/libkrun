@@ -11,10 +11,11 @@
 use std::io::Write;
 use std::mem::size_of;
 
+use crate::virtio::RuntimeGuestMemory;
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
-use vm_memory::{ByteValued, GuestMemoryMmap};
+use vm_memory::ByteValued;
 
 use super::clocks::{Alarm, Clock};
 use super::protocol::*;
@@ -72,7 +73,7 @@ impl Response {
 /// Reads a request from the start of the device-readable buffer. A buffer
 /// that is too small for the request makes the request invalid.
 fn read_request<T: ByteValued>(reader: &Reader) -> Result<T, u8> {
-    reader.clone().read_obj().map_err(|_| VIRTIO_RTC_S_EINVAL)
+    reader.peek_obj().map_err(|_| VIRTIO_RTC_S_EINVAL)
 }
 
 /// The response has to fit into the device-writable buffer.
@@ -233,7 +234,7 @@ fn write_status(writer: &mut Writer, status: u8) {
 fn handle_request(
     clocks: &mut [Clock],
     have_alarm: bool,
-    mem: &GuestMemoryMmap,
+    mem: &RuntimeGuestMemory,
     head: DescriptorChain<'_>,
 ) -> (u32, bool) {
     let (reader, mut writer) = match (Reader::new(mem, head.clone()), Writer::new(mem, head)) {
@@ -266,7 +267,7 @@ fn next_pending(clocks: &[Clock]) -> Option<usize> {
 
 /// Writes an alarm notification for `clock_id` into an alarmq buffer.
 fn write_alarm_notification(
-    mem: &GuestMemoryMmap,
+    mem: &RuntimeGuestMemory,
     head: DescriptorChain<'_>,
     clock_id: usize,
 ) -> Result<u32, ()> {
@@ -530,7 +531,7 @@ impl VirtioDevice for Rtc {
 
     fn activate(
         &mut self,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         interrupt: InterruptTransport,
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult {

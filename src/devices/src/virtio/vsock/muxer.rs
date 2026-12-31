@@ -33,12 +33,12 @@ use super::tsi_wire;
 use super::unix_proxy::UnixProxy;
 #[cfg(windows)]
 use super::windows::sockaddr_storage::SockaddrStorage;
+use crate::virtio::RuntimeGuestMemory;
 use crossbeam_channel::{Sender, unbounded};
 #[cfg(unix)]
 use nix::sys::socket::SockaddrStorage;
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use utils::eventfd::EventFd;
-use vm_memory::GuestMemoryMmap;
 
 use crate::virtio::InterruptTransport;
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -130,7 +130,7 @@ pub fn push_packet(
     rx: MuxerRx,
     rxq_mutex: &Arc<Mutex<MuxerRxQ>>,
     queue_mutex: &Arc<Mutex<VirtQueue>>,
-    mem: &GuestMemoryMmap,
+    mem: &RuntimeGuestMemory,
 ) -> bool {
     #[cfg(feature = "tsi-fault-injection")]
     let packets = rxq_mutex.lock().unwrap().faults.filter(rx);
@@ -178,7 +178,7 @@ pub struct VsockMuxer {
     cid: u64,
     host_port_map: Option<HashMap<u16, u16>>,
     queue: Option<Arc<Mutex<VirtQueue>>>,
-    mem: Option<GuestMemoryMmap>,
+    mem: Option<RuntimeGuestMemory>,
     rxq: Arc<Mutex<MuxerRxQ>>,
     epoll: Epoll,
     interrupt: Option<InterruptTransport>,
@@ -237,7 +237,7 @@ impl VsockMuxer {
 
     pub(crate) fn activate(
         &mut self,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         queue: Arc<Mutex<VirtQueue>>,
         interrupt: InterruptTransport,
     ) {
@@ -1341,7 +1341,7 @@ mod stream_tests {
     use std::process;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use vm_memory::{Bytes, GuestAddress};
+    use vm_memory::GuestAddress;
 
     use super::*;
     use crate::virtio::descriptor_utils::{DescriptorType, create_descriptor_chain};
@@ -1353,7 +1353,7 @@ mod stream_tests {
 
     #[cfg(unix)]
     fn guest_stream_packet(
-        mem: &GuestMemoryMmap,
+        mem: &RuntimeGuestMemory,
         op: u16,
         guest_port: u32,
         host_port: u32,
@@ -1362,7 +1362,7 @@ mod stream_tests {
     }
 
     fn guest_stream_packet_with_body(
-        mem: &GuestMemoryMmap,
+        mem: &RuntimeGuestMemory,
         op: u16,
         guest_port: u32,
         host_port: u32,
@@ -1443,7 +1443,7 @@ mod stream_tests {
         )
         .unwrap();
         let mut listener = UnixAcceptorProxy::new(0, &path.0, host_port).unwrap();
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x8000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x8000)]).unwrap();
         let ring = TestQueue::new(GuestAddress(0), &mem, 8);
         muxer.mem = Some(mem.clone());
         let queue = Arc::new(Mutex::new(ring.create_queue()));
@@ -1688,7 +1688,7 @@ mod stream_tests {
         for replace_listener in [false, true] {
             let mut muxer =
                 VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None).unwrap();
-            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x8000)]).unwrap();
+            let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x8000)]).unwrap();
             let queue = Arc::new(Mutex::new(VirtQueue::new(8)));
             let insert_listener = |request_id| {
                 let mut listener = TsiStreamProxy::new(
@@ -1793,7 +1793,7 @@ mod stream_tests {
                 None,
             )
             .unwrap();
-            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x8000)]).unwrap();
+            let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x8000)]).unwrap();
             let ring = TestQueue::new(GuestAddress(0), &mem, 2);
             let queue = Arc::new(Mutex::new(ring.create_queue()));
             muxer.mem = Some(mem.clone());
@@ -1871,10 +1871,10 @@ mod protected_path_tests {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::thread;
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
-    use vm_memory::{Bytes, GuestAddress};
+    use vm_memory::GuestAddress;
 
     fn guest_packet(
-        mem: &GuestMemoryMmap,
+        mem: &RuntimeGuestMemory,
         type_: u16,
         op: u16,
         src_port: u32,
@@ -1905,7 +1905,7 @@ mod protected_path_tests {
         VsockPacket::from_tx_virtq_head(&chain).unwrap()
     }
 
-    fn guest_control_packet(mem: &GuestMemoryMmap, operation: u32, body: &[u8]) -> VsockPacket {
+    fn guest_control_packet(mem: &RuntimeGuestMemory, operation: u32, body: &[u8]) -> VsockPacket {
         let mut data = vec![0; tsi_wire::CONTROL_HEADER_LEN + body.len()];
         data[..4].copy_from_slice(&tsi_wire::VERSION.to_le_bytes());
         data[4..8].copy_from_slice(&operation.to_le_bytes());
@@ -1924,7 +1924,7 @@ mod protected_path_tests {
 
     #[test]
     fn control_dispatch_uses_one_guest_memory_snapshot() {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
         let mut body = [0u8; 12];
         body[0..4].copy_from_slice(&0x1000u32.to_le_bytes());
         body[4..6].copy_from_slice(&2u16.to_le_bytes());
@@ -1964,7 +1964,7 @@ mod protected_path_tests {
             ),
         ] {
             let mut muxer = VsockMuxer::new(3, None, None, flags, None, None).unwrap();
-            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
+            let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
             muxer.mem = Some(mem.clone());
             muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
             let packet = guest_control_packet(&mem, defs::TSI_OP_CAPABILITIES, &[]);
@@ -1984,7 +1984,7 @@ mod protected_path_tests {
     #[test]
     fn unknown_oneway_control_has_no_reply() {
         let mut muxer = VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None).unwrap();
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
         muxer.mem = Some(mem.clone());
         muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
         let mut data = vec![0; tsi_wire::CONTROL_HEADER_LEN];
@@ -2002,7 +2002,7 @@ mod protected_path_tests {
         assert!(muxer.rxq.lock().unwrap().is_empty());
     }
 
-    fn create_packet(mem: &GuestMemoryMmap, peer_port: u32) -> VsockPacket {
+    fn create_packet(mem: &RuntimeGuestMemory, peer_port: u32) -> VsockPacket {
         let mut body = [0u8; 12];
         body[0..4].copy_from_slice(&peer_port.to_le_bytes());
         body[4..6].copy_from_slice(&defs::LINUX_AF_INET.to_le_bytes());
@@ -2020,7 +2020,7 @@ mod protected_path_tests {
     #[test]
     fn create_reply_reports_emfile_when_proxy_limit_is_reached() {
         let mut muxer = VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None).unwrap();
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
         muxer.mem = Some(mem.clone());
         muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
         muxer.proxy_limit = Some(1);
@@ -2048,7 +2048,7 @@ mod protected_path_tests {
             None,
         )
         .unwrap();
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
         muxer.mem = Some(mem.clone());
         muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
         muxer.proxy_limit = Some(0);
@@ -2093,7 +2093,7 @@ mod protected_path_tests {
             None,
         )
         .unwrap();
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
         muxer.mem = Some(mem.clone());
         muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
         let packet = guest_packet(
@@ -2178,7 +2178,7 @@ mod protected_path_tests {
             None,
         )
         .unwrap();
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
         let queue = Arc::new(Mutex::new(VirtQueue::new(256)));
         muxer.mem = Some(mem.clone());
         muxer.queue = Some(queue.clone());
@@ -2243,7 +2243,7 @@ mod protected_path_tests {
             None,
         )
         .unwrap();
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
         muxer.mem = Some(mem.clone());
         muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
         let listener = UnixAcceptorProxy::new(id, &path, port).unwrap();
@@ -2425,7 +2425,7 @@ mod protected_path_tests {
         thread::spawn(move || {
             let mut muxer =
                 VsockMuxer::new(3, None, None, TsiFlags::HIJACK_INET, None, None).unwrap();
-            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
+            let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
             muxer.mem = Some(mem.clone());
             muxer.queue = Some(Arc::new(Mutex::new(VirtQueue::new(256))));
             let id = (0x1000u64 << 32) | defs::TSI_PROXY_PORT as u64;

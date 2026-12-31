@@ -2,11 +2,12 @@ use std::ops::Range;
 use std::os::fd::{AsRawFd, RawFd};
 use std::thread;
 
+use crate::virtio::RuntimeGuestMemory;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use utils::epoll::{EpollEvent, EventSet};
 use utils::pollable_channel::{PollableChannelReciever, PollableChannelSender, pollable_channel};
 use utils::worker_message::{RECLAIM_BLOCK_SIZE, WorkerMessage};
-use vm_memory::{GuestAddress, GuestMemoryMmap};
+use vm_memory::GuestAddress;
 
 use super::defs::QUEUE_SIZE;
 use super::device::{Balloon, FRQ_INDEX, FreeRange, coalesce};
@@ -63,7 +64,7 @@ impl FreePageReclaim {
     /// [`FreePageReclaim::take_done`] returns it.
     pub(super) fn release(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &RuntimeGuestMemory,
         head: u16,
         ranges: Vec<FreeRange>,
     ) -> bool {
@@ -77,7 +78,7 @@ impl FreePageReclaim {
     /// that isn't reclaimed. The tests use it to count the calls.
     pub(super) fn release_with(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &RuntimeGuestMemory,
         head: u16,
         ranges: Vec<FreeRange>,
         mut discard: impl FnMut(&FreeRange),
@@ -264,9 +265,9 @@ mod tests {
     use std::thread::sleep;
     use std::time::{Duration, Instant};
 
+    use crate::virtio::RuntimeGuestMemory;
     use crossbeam_channel::RecvTimeoutError;
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    use vm_memory::{Bytes, GuestMemoryMmap};
 
     use super::super::test_util;
     use super::*;
@@ -296,7 +297,7 @@ mod tests {
     impl<'a> TestDevice<'a> {
         /// Attaches and activates a balloon, calling set_free_page_reporting_mode() unless `mode`
         /// is None.
-        fn new(mem: &'a GuestMemoryMmap, mode: Option<FreePageReportingMode>) -> Self {
+        fn new(mem: &'a RuntimeGuestMemory, mode: Option<FreePageReportingMode>) -> Self {
             let mut dev = test_util::TestDevice::new(mem);
             if let Some(mode) = mode {
                 dev.balloon.set_free_page_reporting_mode(mode);
@@ -317,8 +318,8 @@ mod tests {
         }
     }
 
-    fn guest_memory() -> GuestMemoryMmap {
-        GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 16 << 20)]).unwrap()
+    fn guest_memory() -> RuntimeGuestMemory {
+        RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 16 << 20)]).unwrap()
     }
 
     #[test]

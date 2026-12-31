@@ -153,7 +153,7 @@ impl NetBackend for Unixstream {
 
     fn read_frames_to_guest(
         &mut self,
-        mem: &vm_memory::GuestMemoryMmap,
+        mem: &crate::virtio::RuntimeGuestMemory,
         rx_queue: &mut crate::virtio::queue::Queue,
     ) -> Result<u32, ReadError> {
         sys::read_frames_to_guest(self, mem, rx_queue)

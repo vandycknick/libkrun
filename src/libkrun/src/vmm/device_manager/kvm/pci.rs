@@ -17,6 +17,7 @@ use devices::virtio::{
 };
 use kvm_ioctls::{IoEventAddress, NoDatamatch, VmFd};
 use utils::eventfd::EventFd;
+#[cfg(test)]
 use vm_memory::GuestMemoryMmap;
 
 use crate::vmm::device_manager::irq::IrqAllocator;
@@ -132,7 +133,7 @@ impl PciHostManager {
     pub fn register_virtio_device(
         &mut self,
         vm: Arc<VmFd>,
-        guest_memory: GuestMemoryMmap,
+        guest_memory: devices::virtio::RuntimeGuestMemory,
         device: Arc<Mutex<dyn VirtioDevice>>,
     ) -> Result<arch::x86_64::PciFunctionInfo> {
         if self.next_device > 31 {
@@ -237,7 +238,7 @@ mod tests {
 
         fn activate(
             &mut self,
-            _mem: GuestMemoryMmap,
+            _mem: devices::virtio::RuntimeGuestMemory,
             _intc: InterruptTransport,
             _queues: Vec<DeviceQueue>,
         ) -> ActivateResult {
@@ -263,6 +264,7 @@ mod tests {
         let mut arch_mem_info = arch::ArchMemoryInfo::default();
         let vm = builder::setup_vm(&guest_mem, &mut arch_mem_info, false).unwrap();
         let _kvmioapic = KvmIoapic::new(vm.fd()).unwrap();
+        let guest_mem = devices::virtio::RuntimeGuestMemory::untracked(guest_mem).unwrap();
 
         let irqs = IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, arch::IRQ_RESERVED);
         let mut mmio = MMIODeviceManager::new(&mut 0xd000_0000, irqs.clone());
@@ -308,6 +310,7 @@ mod tests {
         let vm = builder::setup_vm(&guest_mem, &mut arch_mem_info, false).unwrap();
 
         let irqs = IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_BASE, &[]);
+        let guest_mem = devices::virtio::RuntimeGuestMemory::untracked(guest_mem).unwrap();
         // Another manager already took the only IRQ.
         irqs.alloc().unwrap();
         let mut pci = PciHostManager::new(irqs);

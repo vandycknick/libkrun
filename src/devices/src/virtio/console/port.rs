@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::{mem, thread};
 
-use vm_memory::GuestMemoryMmap;
+use crate::virtio::RuntimeGuestMemory;
 
 use crate::virtio::console::console_control::ConsoleControl;
 use crate::virtio::console::port_io::{PortInput, PortOutput};
@@ -123,7 +123,7 @@ impl Port {
 
     pub fn start(
         &mut self,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         rx_queue: Queue,
         tx_queue: Queue,
         interrupt: InterruptTransport,

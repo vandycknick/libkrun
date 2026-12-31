@@ -6,6 +6,7 @@ use std::thread;
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use utils::eventfd::EventFd;
 
+use crate::virtio::RuntimeGuestMemory;
 #[cfg(target_os = "macos")]
 use crossbeam_channel::Sender;
 use rutabaga_gfx::{
@@ -14,7 +15,7 @@ use rutabaga_gfx::{
 };
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
-use vm_memory::{GuestAddress, GuestMemoryMmap};
+use vm_memory::GuestAddress;
 
 use super::super::descriptor_utils::{Reader, Writer};
 use super::super::{DeviceQueue, GpuError, Queue as VirtQueue};
@@ -32,7 +33,7 @@ use krun_display::Rect;
 pub struct Worker<F> {
     control_evt: EventFd,
     control_queue: Arc<Mutex<VirtQueue>>,
-    mem: GuestMemoryMmap,
+    mem: RuntimeGuestMemory,
     interrupt: InterruptTransport,
     shm_region: DeviceShm,
     #[cfg(target_os = "macos")]
@@ -46,7 +47,7 @@ impl<F: DisplayBackend + 'static> Worker<F> {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         control_q: DeviceQueue,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         interrupt: InterruptTransport,
         shm_region: DeviceShm,
         #[cfg(target_os = "macos")] map_sender: Sender<WorkerMessage>,
@@ -112,7 +113,7 @@ impl<F: DisplayBackend + 'static> Worker<F> {
     fn process_gpu_command(
         &mut self,
         virtio_gpu: &mut VirtioGpu<F::Context>,
-        mem: &GuestMemoryMmap,
+        mem: &RuntimeGuestMemory,
         hdr: virtio_gpu_ctrl_hdr,
         cmd: GpuCommand,
         reader: &mut Reader,

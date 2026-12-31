@@ -3,9 +3,9 @@ use std::io::Write;
 use std::mem::size_of;
 use std::thread::JoinHandle;
 
+use crate::virtio::RuntimeGuestMemory;
 use log::{debug, error};
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
-use vm_memory::GuestMemoryMmap;
 
 use super::super::{
     ActivateError, ActivateResult, DeviceQueue, DeviceState, QueueConfig, VirtioDevice,
@@ -238,7 +238,7 @@ impl<B: InputBackend + 'static> VirtioDevice for Input<B> {
 
     fn activate(
         &mut self,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         interrupt: InterruptTransport,
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult {
@@ -405,7 +405,7 @@ mod tests {
     }
 
     fn activate(input: &mut Input<TestBackend>) -> ActivateResult {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
         let interrupt =
             InterruptTransport::new(DummyIrqChip::new().into(), "input-test".into()).unwrap();
         let queues = defs::QUEUE_CONFIG

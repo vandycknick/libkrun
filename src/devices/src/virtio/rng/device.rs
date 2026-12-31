@@ -1,6 +1,6 @@
+use crate::virtio::RuntimeGuestMemory;
 use rand::{TryRng, rngs::SysRng};
 use utils::eventfd::EventFd;
-use vm_memory::{Bytes, GuestMemoryMmap};
 
 use super::super::{
     ActivateError, ActivateResult, DeviceQueue, DeviceState, QueueConfig, RngError, VirtioDevice,
@@ -126,7 +126,7 @@ impl VirtioDevice for Rng {
 
     fn activate(
         &mut self,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         interrupt: InterruptTransport,
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult {

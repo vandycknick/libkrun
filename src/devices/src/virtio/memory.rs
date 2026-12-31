@@ -24,9 +24,13 @@ impl RuntimeGuestMemory {
     }
     #[cfg(test)]
     pub fn from_ranges(ranges: &[(GuestAddress, usize)]) -> Result<Self, GuestMemoryError> {
-        use arch::guest_memory::BackingKind;
         let memory = vm_memory::GuestMemoryMmap::from_ranges(ranges)
             .map_err(|error| GuestMemoryError::IOError(std::io::Error::other(error)))?;
+        Self::untracked(memory)
+    }
+
+    pub fn untracked(memory: vm_memory::GuestMemoryMmap) -> Result<Self, GuestMemoryError> {
+        use arch::guest_memory::BackingKind;
         let (domain, authority, mut control) =
             MemoryDomain::construct(memory, 4096, BackingKind::Boot)?;
         control.finish_untracked(authority)?;
@@ -34,21 +38,6 @@ impl RuntimeGuestMemory {
     }
     pub fn allows_external_mapping(&self) -> bool {
         self.domain.allows_external_mapping()
-    }
-    #[cfg(feature = "vhost-user")]
-    pub(crate) fn with_external_mapping<T>(
-        &self,
-        operation: impl FnOnce(&vm_memory::GuestMemoryMmap) -> T,
-    ) -> Result<T, GuestMemoryError> {
-        self.domain.with_external_mapping(operation)
-    }
-    #[cfg(feature = "vhost-user")]
-    pub(crate) fn external_host_address(
-        &self,
-        address: GuestAddress,
-    ) -> Result<*mut u8, GuestMemoryError> {
-        use vm_memory::GuestMemoryBackend;
-        self.with_external_mapping(|memory| memory.get_host_address(address))?
     }
     pub fn checked_offset(&self, base: GuestAddress, offset: usize) -> Option<GuestAddress> {
         self.domain.checked_offset(base, offset)

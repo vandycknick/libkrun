@@ -12,10 +12,10 @@ use super::packet::{TsiAcceptReq, TsiConnectReq, TsiListenReq, VsockPacket};
 use super::proxy::{AsRawFd, OwnedFd, Proxy, ProxyError, ProxyStatus, ProxyUpdate, RawFd, RecvPkt};
 use super::send_queue::SendQueue;
 
+use crate::virtio::RuntimeGuestMemory;
 #[cfg(windows)]
 use utils::epoll::Epoll;
 use utils::epoll::EventSet;
-use vm_memory::GuestMemoryMmap;
 
 #[cfg(unix)]
 mod unix;
@@ -45,7 +45,7 @@ pub struct UnixProxy {
     pub(crate) cid: u64,
     pub(crate) fd: OwnedFd,
     pub status: ProxyStatus,
-    pub(crate) mem: GuestMemoryMmap,
+    pub(crate) mem: RuntimeGuestMemory,
     pub(crate) queue: Arc<Mutex<VirtQueue>>,
     pub(crate) rxq: Arc<Mutex<MuxerRxQ>>,
     pub(crate) path: PathBuf,
@@ -106,7 +106,7 @@ impl UnixProxy {
         id: u64,
         cid: u64,
         local_port: u32,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         queue: Arc<Mutex<VirtQueue>>,
         rxq: Arc<Mutex<MuxerRxQ>>,
         path: PathBuf,
@@ -147,7 +147,7 @@ impl UnixProxy {
         local_port: u32,
         peer_port: u32,
         fd: OwnedFd,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         queue: Arc<Mutex<VirtQueue>>,
         rxq: Arc<Mutex<MuxerRxQ>>,
     ) -> Self {

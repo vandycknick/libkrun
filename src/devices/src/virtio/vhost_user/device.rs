@@ -764,11 +764,15 @@ impl<F: DisplayBackend + 'static> VirtioDevice for VhostUserDevice<F> {
 
     fn activate(
         &mut self,
-        mem: GuestMemoryMmap,
+        mem: crate::virtio::RuntimeGuestMemory,
         interrupt: InterruptTransport,
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult {
-        if let Err(e) = self.activate_vhost_user(&mem, &queues) {
+        if let Err(e) = mem
+            .domain()
+            .with_external_mapping(|raw| self.activate_vhost_user(raw, &queues))
+            .map_err(|_| ActivateError::BadActivate)?
+        {
             error!(
                 "{}: failed to activate vhost-user device: {}",
                 self.device_name, e

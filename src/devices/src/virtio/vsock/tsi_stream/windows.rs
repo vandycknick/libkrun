@@ -506,6 +506,7 @@ pub(crate) fn process_event(proxy: &mut super::TsiStreamProxy, evset: EventSet) 
 mod tests {
     use super::*;
     use crate::virtio::Queue;
+    use crate::virtio::RuntimeGuestMemory;
     use crate::virtio::vsock::defs::{LINUX_AF_UNIX, TSI_CONTROL_PORT, TSI_PROXY_PORT};
     use crate::virtio::vsock::muxer_rxq::MuxerRxQ;
     use crate::virtio::vsock::tsi_stream::TsiStreamProxy;
@@ -514,7 +515,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use utils::epoll::Epoll;
-    use vm_memory::{GuestAddress, GuestMemoryMmap};
+    use vm_memory::GuestAddress;
     use windows_sys::Win32::Networking::WinSock::AF_UNIX;
 
     struct TestPath {
@@ -559,7 +560,7 @@ mod tests {
             TSI_PROXY_PORT,
             req.peer_port,
             TSI_CONTROL_PORT,
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 4096)]).unwrap(),
+            RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 4096)]).unwrap(),
             Arc::new(Mutex::new(Queue::new(8))),
             Arc::new(Mutex::new(MuxerRxQ::new())),
         )

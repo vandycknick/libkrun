@@ -18,6 +18,7 @@ use super::worker::NetWorker;
 
 #[cfg(windows)]
 use super::unixstream::Unixstream;
+use crate::virtio::RuntimeGuestMemory;
 use std::cmp;
 use std::io::Write;
 use std::mem::size_of;
@@ -28,7 +29,7 @@ use std::os::windows::io::{AsSocket, OwnedSocket};
 use std::path::PathBuf;
 use virtio_bindings::virtio_net::VIRTIO_NET_F_MAC;
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
-use vm_memory::{ByteValued, GuestMemoryError, GuestMemoryMmap};
+use vm_memory::{ByteValued, GuestMemoryError};
 
 const VIRTIO_F_VERSION_1: u32 = 32;
 
@@ -198,7 +199,7 @@ impl VirtioDevice for Net {
 
     fn activate(
         &mut self,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         interrupt: InterruptTransport,
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult {

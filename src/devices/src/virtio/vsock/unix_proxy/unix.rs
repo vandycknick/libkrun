@@ -598,14 +598,12 @@ mod tests {
     use std::io::Write;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
-    use std::thread;
-    use std::time::Duration;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use crate::virtio::RuntimeGuestMemory;
     use nix::sys::socket::{setsockopt, sockopt};
-    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+    use vm_memory::GuestAddress;
 
     use super::super::UnixProxy;
     use super::*;
@@ -638,7 +636,7 @@ mod tests {
         setsockopt(&socket, sockopt::SndBuf, &4096).unwrap();
         while send_host(socket.as_raw_fd(), &[0; 4096]).unwrap() > 0 {}
 
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
         let ring = VirtQueue::new(GuestAddress(0), &mem, 2);
         let mut proxy = UnixProxy::new_reverse(
             1,
@@ -671,7 +669,7 @@ mod tests {
     #[test]
     fn rx_queue_refill_resumes_pending_stream_reads() {
         let (socket, mut peer) = UnixStream::pair().unwrap();
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
         let ring = VirtQueue::new(GuestAddress(0), &mem, 2);
         let mut proxy = UnixProxy::new_reverse(
             1,
@@ -718,7 +716,7 @@ mod tests {
 
     #[test]
     fn fatal_read_takes_precedence_over_a_credit_request() {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
         let ring = VirtQueue::new(GuestAddress(0), &mem, 2);
         let unconnected = create_socket(1).unwrap();
         let mut proxy = UnixProxy::new_reverse(
@@ -790,6 +788,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn full_live_backlog_does_not_block_acceptor_startup() {
+        use std::{sync::mpsc, thread, time::Duration};
+
         let path = socket_path("full-backlog");
         let listener = UnixListener::bind(&path).unwrap();
         listen(&listener, Backlog::new(1).unwrap()).unwrap();

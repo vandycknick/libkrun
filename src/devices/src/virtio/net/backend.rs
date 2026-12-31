@@ -6,7 +6,7 @@ use std::os::fd::RawFd;
 use std::os::windows::io::RawSocket;
 
 #[cfg(windows)]
-use vm_memory::GuestMemoryMmap;
+use crate::virtio::RuntimeGuestMemory;
 
 #[cfg(unix)]
 pub type SysError = nix::Error;
@@ -99,7 +99,7 @@ pub trait NetBackend {
 
     fn read_frames_to_guest(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &RuntimeGuestMemory,
         rx_queue: &mut crate::virtio::queue::Queue,
     ) -> Result<u32, ReadError>;
 

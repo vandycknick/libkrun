@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::thread::JoinHandle;
 
+use crate::virtio::RuntimeGuestMemory;
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use utils::windows::AsRawFd;
-use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Address, GuestAddress};
 
 use crate::virtio::ActivateError;
 use crate::virtio::net::backend::{NetBackend, ReadError, WriteError, WriteStatus};
@@ -34,7 +35,7 @@ impl NetWorker {
         rx_q: DeviceQueue,
         tx_q: DeviceQueue,
         interrupt: InterruptTransport,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         _acked_features: u64,
         socket: BorrowedSocket<'_>,
     ) -> Result<Self, ActivateError> {
@@ -106,7 +107,7 @@ impl NetWorker {
 struct NetRxWorker {
     rx_q: DeviceQueue,
     interrupt: InterruptTransport,
-    mem: GuestMemoryMmap,
+    mem: RuntimeGuestMemory,
     backend: Box<dyn NetBackend + Send>,
     exit_flag: Arc<AtomicBool>,
     stop_event: EventFd,
@@ -271,7 +272,7 @@ impl NetRxWorker {
 struct NetTxWorker {
     tx_q: DeviceQueue,
     interrupt: InterruptTransport,
-    mem: GuestMemoryMmap,
+    mem: RuntimeGuestMemory,
     backend: Box<dyn NetBackend + Send>,
     tx_iovec: Vec<(GuestAddress, usize)>,
     pending_indices: Vec<u16>,

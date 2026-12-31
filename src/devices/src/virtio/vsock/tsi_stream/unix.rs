@@ -526,6 +526,7 @@ pub(crate) fn do_connect(
 mod protected_path_tests {
     use super::super::{MuxerRxQ, TsiStreamProxy, VirtQueue};
     use super::*;
+    use crate::virtio::RuntimeGuestMemory;
     use std::mem;
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::symlink;
@@ -533,7 +534,7 @@ mod protected_path_tests {
     use std::slice::from_ref;
     use std::sync::{Arc, Mutex};
     use std::time::{SystemTime, UNIX_EPOCH};
-    use vm_memory::{GuestAddress, GuestMemoryMmap};
+    use vm_memory::GuestAddress;
 
     fn guest_unix_addr(path: &[u8]) -> SockaddrStorage {
         let mut raw: libc::sockaddr_un = unsafe { mem::zeroed() };
@@ -654,7 +655,7 @@ mod protected_path_tests {
             Ok(())
         );
 
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
         let queue = Arc::new(Mutex::new(VirtQueue::new(256)));
         let rxq = Arc::new(Mutex::new(MuxerRxQ::new()));
         let mut proxy = TsiStreamProxy::new(
@@ -862,11 +863,12 @@ pub(crate) fn process_event(proxy: &mut super::TsiStreamProxy, evset: EventSet) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::virtio::RuntimeGuestMemory;
     use nix::poll::{PollFd, PollFlags, poll};
     use std::net::Ipv6Addr;
     use std::os::fd::AsFd;
     use std::sync::{Arc, Mutex};
-    use vm_memory::{GuestAddress, GuestMemoryMmap};
+    use vm_memory::GuestAddress;
 
     use crate::virtio::Queue as VirtQueue;
     use crate::virtio::vsock::muxer_rxq::MuxerRxQ;
@@ -927,7 +929,7 @@ mod tests {
             620,
             1024,
             fd,
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+            RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
             Arc::new(Mutex::new(VirtQueue::new(8))),
             Arc::new(Mutex::new(MuxerRxQ::new())),
         );

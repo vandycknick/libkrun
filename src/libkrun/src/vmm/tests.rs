@@ -67,9 +67,13 @@ fn check_terminal_responses(test_name: &str, control: VmCtl) {
     );
     let (vm_ctl_tx, vm_ctl_rx) = pollable_channel().unwrap();
     let mut mmio_base = MMIO_MEM_START;
+    let guest_memory =
+        GuestMemoryMmap::from_ranges(&[(GuestAddress(0x8000_0000), 0x1000)]).unwrap();
     let mut vmm = Vmm {
+        runtime_memory: devices::virtio::RuntimeGuestMemory::untracked(guest_memory.clone())
+            .unwrap(),
         shm_manager: ShmManager::new(&arch_memory_info),
-        guest_memory: GuestMemoryMmap::from_ranges(&[(GuestAddress(0x8000_0000), 0x1000)]).unwrap(),
+        guest_memory,
         arch_memory_info,
         kernel_cmdline: KernelCmdline::new(0x1000),
         vcpus_handles: vec![handle],

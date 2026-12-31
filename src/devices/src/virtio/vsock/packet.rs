@@ -234,12 +234,16 @@ pub struct VsockPacket {
     host_len: Option<u32>,
 }
 
-fn get_host_address<T: GuestMemoryBackend>(
-    mem: &T,
+fn get_host_address(
+    mem: &crate::virtio::RuntimeGuestMemory,
     guest_addr: GuestAddress,
     size: usize,
 ) -> result::Result<*mut u8, GuestMemoryError> {
-    Ok(mem.get_slice(guest_addr, size)?.ptr_guard_mut().as_ptr())
+    // The TSI transport holds raw guest pointers. Export is denied for
+    // tracked and restored RAM, which require scoped access throughout.
+    mem.domain().with_external_mapping(|raw| {
+        Ok(raw.get_slice(guest_addr, size)?.ptr_guard_mut().as_ptr())
+    })?
 }
 
 fn data_regions(
@@ -907,9 +911,9 @@ impl VsockPacket {
 #[cfg(test)]
 mod descriptor_tests {
     use super::*;
+    use crate::virtio::RuntimeGuestMemory;
     use crate::virtio::queue::{Descriptor, VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
     use crate::virtio::vsock::tsi_wire;
-    use vm_memory::{Bytes, GuestMemoryMmap};
 
     const TABLE: GuestAddress = GuestAddress(0x1000);
 
@@ -917,8 +921,8 @@ mod descriptor_tests {
         GuestAddress(0x10000 + index as u64 * 0x20000)
     }
 
-    fn memory(layout: &[usize], writable: bool, data_len: u32) -> GuestMemoryMmap {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x100000)]).unwrap();
+    fn memory(layout: &[usize], writable: bool, data_len: u32) -> RuntimeGuestMemory {
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x100000)]).unwrap();
         for (i, &len) in layout.iter().enumerate() {
             let mut flags = if writable { VIRTQ_DESC_F_WRITE } else { 0 };
             if i + 1 < layout.len() {
@@ -942,7 +946,7 @@ mod descriptor_tests {
         mem
     }
 
-    fn head(mem: &GuestMemoryMmap) -> DescriptorChain<'_> {
+    fn head(mem: &RuntimeGuestMemory) -> DescriptorChain<'_> {
         DescriptorChain::checked_new(mem, TABLE, 16, 0).unwrap()
     }
 
@@ -979,7 +983,7 @@ mod descriptor_tests {
         let pkt = VsockPacket::from_tx_virtq_head(&head(&mem)).unwrap();
         assert_eq!(pkt.buf().unwrap(), b"data");
     }
-    fn write_payload(mem: &GuestMemoryMmap, layout: &[usize], data: &[u8]) {
+    fn write_payload(mem: &RuntimeGuestMemory, layout: &[usize], data: &[u8]) {
         let mut offset = 0;
         for (i, &len) in layout.iter().enumerate() {
             let start = if i == 0 { VSOCK_PKT_HDR_SIZE } else { 0 };
@@ -997,7 +1001,7 @@ mod descriptor_tests {
         assert_eq!(offset, data.len());
     }
 
-    fn read_payload(mem: &GuestMemoryMmap, layout: &[usize], len: usize) -> Vec<u8> {
+    fn read_payload(mem: &RuntimeGuestMemory, layout: &[usize], len: usize) -> Vec<u8> {
         let mut data = vec![0; len];
         let mut offset = 0;
         for (i, &size) in layout.iter().enumerate() {

@@ -16,7 +16,6 @@ use devices::virtio::{MmioTransport, VirtioDevice};
 use kernel::cmdline as kernel_cmdline;
 use kvm_ioctls::{IoEventAddress, VmFd};
 use utils::eventfd::EventFd;
-use vm_memory::GuestMemoryMmap;
 
 use crate::vmm::device_manager::irq::{IrqAllocator, IrqsExhausted};
 
@@ -131,7 +130,7 @@ impl MMIODeviceManager {
     pub fn register_mmio_device(
         &mut self,
         vm: &VmFd,
-        memory: GuestMemoryMmap,
+        memory: devices::virtio::RuntimeGuestMemory,
         intc: IrqChip,
         device: Arc<Mutex<dyn VirtioDevice>>,
         type_id: u32,
@@ -385,7 +384,7 @@ mod tests {
         ) -> Result<u64> {
             let (mmio_base, _irq) = self.register_mmio_device(
                 vm,
-                guest_mem,
+                devices::virtio::RuntimeGuestMemory::untracked(guest_mem).unwrap(),
                 DummyIrqChip::new().into(),
                 device,
                 type_id,
@@ -442,7 +441,7 @@ mod tests {
 
         fn activate(
             &mut self,
-            _mem: GuestMemoryMmap,
+            _mem: devices::virtio::RuntimeGuestMemory,
             _intc: InterruptTransport,
             _queues: Vec<DeviceQueue>,
         ) -> ActivateResult {
