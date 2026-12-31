@@ -1,17 +1,18 @@
 use crate::virtio::{ReadView, WriteView};
-use libc::{
-    F_GETFL, F_SETFL, O_NONBLOCK, STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, TIOCGWINSZ, fcntl,
-};
+use libc::{STDERR_FILENO, STDIN_FILENO, STDOUT_FILENO, TIOCGWINSZ};
 use nix::errno::Errno;
+use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::ioctl_read_bad;
 use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
 use nix::unistd::{dup, isatty};
 use std::fs::File;
-use std::io;
+use std::io::{self, ErrorKind};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd, RawFd};
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
 
-use super::{PortInput, PortInputEmpty, PortOutput, PortTerminalProperties};
+use crate::virtio::console::port_io::{
+    PortInput, PortInputEmpty, PortOutput, PortTerminalProperties,
+};
 
 pub fn stdin() -> Result<Box<dyn PortInput + Send>, nix::Error> {
     let fd = dup_raw_fd_into_owned(STDIN_FILENO)?;
@@ -37,10 +38,9 @@ pub fn term_fd(
     term_fd: RawFd,
 ) -> Result<Box<dyn PortTerminalProperties + Send + Sync>, nix::Error> {
     let fd = dup_raw_fd_into_owned(term_fd)?;
-    assert!(
-        isatty(&fd).is_ok_and(|v| v),
-        "Expected fd {fd:?}, to be a tty, to query the window size!"
-    );
+    if !isatty(&fd)? {
+        return Err(Errno::ENOTTY);
+    }
     Ok(Box::new(PortTerminalPropertiesFd(fd)))
 }
 
@@ -79,15 +79,16 @@ impl PortInput for PortInputFd {
         }
     }
 
-    fn wait_until_readable(&self, stopfd: Option<&EventFd>) {
-        let mut poll_fds = Vec::new();
-        poll_fds.push(PollFd::new(self.0.as_fd(), PollFlags::POLLIN));
-        if let Some(stopfd) = stopfd {
-            // SAFETY: we trust stopfd won't go away to avoid a dup call here.
-            let borrowed_fd = unsafe { BorrowedFd::borrow_raw(stopfd.as_raw_fd()) };
-            poll_fds.push(PollFd::new(borrowed_fd, PollFlags::POLLIN));
-        }
-        poll(&mut poll_fds, PollTimeout::NONE).expect("Failed to poll");
+    fn wait_until_readable(&self, stopfd: Option<&EventFd>) -> io::Result<()> {
+        let stop = stopfd.map(|fd| unsafe { BorrowedFd::borrow_raw(fd.as_raw_fd()) });
+        let mut poll_fds = [
+            PollFd::new(self.0.as_fd(), PollFlags::POLLIN),
+            PollFd::new(
+                stop.as_ref().map_or(self.0.as_fd(), AsFd::as_fd),
+                PollFlags::POLLIN,
+            ),
+        ];
+        wait_poll(&mut poll_fds)
     }
 }
 
@@ -96,14 +97,15 @@ impl PortInput for PortInputEmpty {
         Ok(0)
     }
 
-    fn wait_until_readable(&self, stopfd: Option<&EventFd>) {
+    fn wait_until_readable(&self, stopfd: Option<&EventFd>) -> io::Result<()> {
         if let Some(stopfd) = stopfd {
-            // SAFETY: we trust stopfd won't go away to avoid a dup call here.
-            let borrowed_fd = unsafe { BorrowedFd::borrow_raw(stopfd.as_raw_fd()) };
-            let mut poll_fds = [PollFd::new(borrowed_fd, PollFlags::POLLIN)];
-            poll(&mut poll_fds, PollTimeout::NONE).expect("Failed to poll");
+            let fd = unsafe { BorrowedFd::borrow_raw(stopfd.as_raw_fd()) };
+            wait_poll(&mut [PollFd::new(fd, PollFlags::POLLIN)])
         } else {
-            std::thread::sleep(std::time::Duration::MAX);
+            Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "empty console input needs a wake endpoint",
+            ))
         }
     }
 }
@@ -127,9 +129,12 @@ impl PortOutput for PortOutputFd {
         }
     }
 
-    fn wait_until_writable(&self) {
-        let mut poll_fds = [PollFd::new(self.0.as_fd(), PollFlags::POLLOUT)];
-        poll(&mut poll_fds, PollTimeout::NONE).expect("Failed to poll");
+    fn wait_until_writable(&self, terminal_stopfd: &EventFd) -> io::Result<()> {
+        let stop = unsafe { BorrowedFd::borrow_raw(terminal_stopfd.as_raw_fd()) };
+        wait_poll(&mut [
+            PollFd::new(self.0.as_fd(), PollFlags::POLLOUT),
+            PollFd::new(stop, PollFlags::POLLIN),
+        ])
     }
 }
 
@@ -140,18 +145,9 @@ fn dup_raw_fd_into_owned(raw_fd: RawFd) -> Result<OwnedFd, nix::Error> {
     Ok(fd)
 }
 
-fn make_non_blocking(as_rw_fd: &impl AsRawFd) -> Result<(), nix::Error> {
-    let fd = as_rw_fd.as_raw_fd();
-    unsafe {
-        let flags = fcntl(fd, F_GETFL, 0);
-        if flags < 0 {
-            return Err(Errno::last());
-        }
-
-        if fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 {
-            return Err(Errno::last());
-        }
-    }
+fn make_non_blocking(fd: &impl AsFd) -> Result<(), nix::Error> {
+    let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL)?);
+    fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
     Ok(())
 }
 
@@ -203,18 +199,35 @@ impl PortInput for PortInputSigInt {
         Ok(1)
     }
 
-    fn wait_until_readable(&self, stopfd: Option<&EventFd>) {
-        let mut poll_fds = Vec::with_capacity(2);
-        // SAFETY: we trust sigint_evt won't go away to avoid a dup call here.
-        let sigint_bfd = unsafe { BorrowedFd::borrow_raw(self.sigint_evt.as_raw_fd()) };
-        poll_fds.push(PollFd::new(sigint_bfd, PollFlags::POLLIN));
-        if let Some(stopfd) = stopfd {
-            // SAFETY: we trust stopfd won't go away to avoid a dup call here.
-            let stop_bfd = unsafe { BorrowedFd::borrow_raw(stopfd.as_raw_fd()) };
-            poll_fds.push(PollFd::new(stop_bfd, PollFlags::POLLIN));
-        }
+    fn wait_until_readable(&self, stopfd: Option<&EventFd>) -> io::Result<()> {
+        let sigint = unsafe { BorrowedFd::borrow_raw(self.sigint_evt.as_raw_fd()) };
+        let stop = stopfd.map(|fd| unsafe { BorrowedFd::borrow_raw(fd.as_raw_fd()) });
+        let mut fds = [
+            PollFd::new(sigint, PollFlags::POLLIN),
+            PollFd::new(stop.as_ref().map_or(sigint, AsFd::as_fd), PollFlags::POLLIN),
+        ];
+        wait_poll(&mut fds)
+    }
+}
 
-        poll(&mut poll_fds, PollTimeout::NONE).expect("Failed to poll");
+fn wait_poll(fds: &mut [PollFd<'_>]) -> io::Result<()> {
+    loop {
+        match poll(fds, PollTimeout::NONE) {
+            Ok(_) => {
+                if fds.iter().any(|fd| {
+                    fd.revents()
+                        .is_some_and(|events| events.contains(PollFlags::POLLNVAL))
+                }) {
+                    return Err(io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "invalid console endpoint",
+                    ));
+                }
+                return Ok(());
+            }
+            Err(Errno::EINTR) => continue,
+            Err(error) => return Err(io::Error::from(error)),
+        }
     }
 }
 
@@ -228,3 +241,101 @@ struct WS {
 }
 
 ioctl_read_bad!(tiocgwinsz, TIOCGWINSZ, WS);
+
+#[cfg(test)]
+mod tests {
+    use crate::virtio::console::port_io::unix::{PortInputFd, PortOutputFd, make_non_blocking};
+    use crate::virtio::console::port_io::{PortInput, PortInputSigInt, PortOutput};
+    use crate::virtio::{ReadView, RuntimeGuestMemory};
+    use nix::unistd::{pipe, read, write};
+    use std::io::ErrorKind;
+    use vm_memory::GuestAddress;
+
+    #[test]
+    fn console_port_views_real_pipe_clipping_and_backing_lifetime() {
+        let (input_fd, producer) = pipe().unwrap();
+        make_non_blocking(&input_fd).unwrap();
+        assert_eq!(write(&producer, b"abcdef").unwrap(), 6);
+        let mut input = PortInputFd(input_fd);
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 4096)]).unwrap();
+        memory.write_slice(&[0x77; 8], GuestAddress(0x100)).unwrap();
+        let destination = memory.write(GuestAddress(0x100), 8).unwrap();
+        drop(memory);
+        assert_eq!(
+            input
+                .read_volatile(destination.write_view(0, 3).unwrap())
+                .unwrap(),
+            3
+        );
+        let mut actual = [0; 8];
+        destination
+            .read_view(0, 8)
+            .unwrap()
+            .read_slice(&mut actual, 0)
+            .unwrap();
+        assert_eq!(&actual[..3], b"abc");
+        assert_eq!(&actual[3..], &[0x77; 5]);
+
+        let (consumer, output_fd) = pipe().unwrap();
+        let mut output = PortOutputFd(output_fd);
+        assert_eq!(
+            output
+                .write_volatile(destination.read_view(0, 3).unwrap())
+                .unwrap(),
+            3
+        );
+        let mut copied = [0; 8];
+        assert_eq!(read(&consumer, &mut copied).unwrap(), 3);
+        assert_eq!(&copied[..3], b"abc");
+        assert_eq!(
+            output
+                .write_volatile(ReadView::from_slice(b"host"))
+                .unwrap(),
+            4
+        );
+        assert_eq!(read(&consumer, &mut copied).unwrap(), 4);
+        assert_eq!(&copied[..4], b"host");
+
+        assert_eq!(
+            input
+                .read_volatile(destination.write_view(3, 5).unwrap())
+                .unwrap(),
+            3
+        );
+        assert_eq!(
+            input
+                .read_volatile(destination.write_view(6, 2).unwrap())
+                .unwrap_err()
+                .kind(),
+            ErrorKind::WouldBlock
+        );
+        destination
+            .read_view(0, 8)
+            .unwrap()
+            .read_slice(&mut actual, 0)
+            .unwrap();
+        assert_eq!(&actual[..6], b"abcdef");
+        assert_eq!(&actual[6..], &[0x77; 2]);
+    }
+
+    #[test]
+    fn console_port_views_empty_ctrl_c_does_not_consume_signal() {
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 4096)]).unwrap();
+        let guard = memory.write(GuestAddress(0x100), 1).unwrap();
+        let mut input = PortInputSigInt::new();
+        input.sigint_evt().write(1).unwrap();
+        assert_eq!(
+            input
+                .read_volatile(guard.write_view(0, 0).unwrap())
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            input
+                .read_volatile(guard.write_view(0, 1).unwrap())
+                .unwrap(),
+            1
+        );
+        assert_eq!(guard.read_view(0, 1).unwrap().read_obj::<u8>(0).unwrap(), 3);
+    }
+}

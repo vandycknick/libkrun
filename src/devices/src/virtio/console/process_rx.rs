@@ -1,149 +1,204 @@
-#[cfg(not(windows))]
-use std::io;
-#[cfg(windows)]
-use std::io::ErrorKind;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-
-use crate::virtio::RuntimeGuestMemory;
-use vm_memory::GuestMemoryError;
-
 use crate::virtio::console::console_control::ConsoleControl;
+use crate::virtio::console::defs::QUEUE_SIZE;
+use crate::virtio::console::port::Direction;
 use crate::virtio::console::port_io::PortInput;
-use crate::virtio::{DescriptorChain, InterruptTransport, Queue};
+use crate::virtio::descriptor_utils::DescriptorChainSnapshot;
+use crate::virtio::lifecycle::ProviderFault;
+use crate::virtio::{InterruptTransport, RuntimeGuestMemory};
+use std::sync::{Arc, Mutex};
+use std::{io, thread};
+use utils::eventfd::EventFd;
+use vm_memory::{GuestAddress, GuestMemoryError};
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn process_rx(
     mem: RuntimeGuestMemory,
-    mut queue: Queue,
+    owner: Arc<Mutex<Direction>>,
     interrupt: InterruptTransport,
     input: Arc<Mutex<Box<dyn PortInput + Send>>>,
     control: Arc<ConsoleControl>,
     port_id: u32,
-    stopfd: utils::eventfd::EventFd,
-    stop: Arc<AtomicBool>,
+    stopfd: Arc<EventFd>,
 ) {
-    let mem = &mem;
-    let mut eof = false;
-
-    let mut input = input.lock().unwrap();
+    let mut snapshot = DescriptorChainSnapshot::new(QUEUE_SIZE);
     loop {
-        let Some(head) = pop_head_blocking(&mut queue, mem, &interrupt, &stop) else {
-            return;
+        let head = {
+            let Ok(mut state) = owner.lock() else {
+                return;
+            };
+            state.started = true;
+            if state.closed || state.eof || state.fault.is_some() {
+                return;
+            }
+            let Some(queue) = state.queue.as_mut() else {
+                return;
+            };
+            if !queue.queue.ready {
+                drop(state);
+                thread::park();
+                continue;
+            }
+            match queue.queue.pop(&mem) {
+                Some(head) => head,
+                None => {
+                    if queue.queue.capture_state().is_err() {
+                        state.fail(ProviderFault::QueueState);
+                        return;
+                    }
+                    drop(state);
+                    thread::park();
+                    continue;
+                }
+            }
         };
-
         let head_index = head.index;
-        let mut bytes_read = 0;
-        for chain in head.into_iter().writable() {
-            match read_to_desc(chain, input.as_mut(), &mut eof) {
-                Ok(0) => {
-                    break;
+        let chain = match snapshot.read(head) {
+            Ok(chain) => chain,
+            Err(_) => {
+                if let Ok(mut state) = owner.lock() {
+                    state.fail(ProviderFault::QueueState);
                 }
-                Ok(len) => {
-                    bytes_read += len;
-                }
-                Err(e) => {
-                    log::error!("Failed to read: {e:?}")
-                }
+                return;
             }
-        }
-
-        if bytes_read != 0 {
-            if let Err(e) = queue.add_used(mem, head_index, bytes_read as u32) {
-                error!("failed to add used elements to the queue: {e:?}");
+        };
+        if chain
+            .descriptors()
+            .iter()
+            .any(|descriptor| descriptor.flags & 2 == 0)
+        {
+            if let Ok(mut state) = owner.lock() {
+                state.fail(ProviderFault::QueueState);
             }
-            #[cfg(target_os = "windows")]
-            // On Windows, ReadFile blocks until data arrives rather than returning WouldBlock (0 bytes).
-            // Because bytes_read is > 0, execution skips the `else if bytes_read == 0` block below
-            // where `interrupt.signal_used_queue()` normally happens, so we must signal the guest here.
-            interrupt.signal_used_queue();
-        }
-
-        // We signal_used_queue only when we get WouldBlock or EOF
-        if eof {
-            interrupt.signal_used_queue();
-            log::trace!("signaling EOF on port {port_id}");
-            control.port_open(port_id, false);
             return;
-        } else if bytes_read == 0 {
-            if let Err(error) = queue.undo_pop(head_index) {
-                error!("failed to return unused descriptor: {error}");
+        }
+        let mut bytes_read = 0u32;
+        let mut eof = false;
+        let mut blocked = false;
+        let mut failed = false;
+        let mut capacity = false;
+        for desc in chain.descriptors() {
+            capacity |= desc.len != 0;
+            let Ok(mut input) = input.lock() else {
+                failed = true;
+                break;
+            };
+            if desc.len == 0 {
+                continue;
+            }
+            #[cfg(windows)]
+            // Blocking ReadFile must not hold a WHP memory guard across the wait.
+            let result = {
+                let mut host = vec![0; desc.len as usize];
+                match input.read_bytes(&mut host) {
+                    Ok(n) if n <= host.len() => {
+                        eof = n == 0;
+                        if let Some(total) = bytes_read.checked_add(n as u32) {
+                            bytes_read = total;
+                            mem.write_slice(&host[..n], GuestAddress(desc.addr))
+                        } else {
+                            Err(GuestMemoryError::InvalidBackendAddress)
+                        }
+                    }
+                    Ok(_) => Err(GuestMemoryError::InvalidBackendAddress),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        blocked = true;
+                        Ok(())
+                    }
+                    Err(error) => Err(GuestMemoryError::IOError(error)),
+                }
+            };
+            #[cfg(unix)]
+            let result = mem.try_write_access(
+                desc.len as usize,
+                GuestAddress(desc.addr),
+                |_, len, _, target| {
+                    loop {
+                        match input.read_volatile(target) {
+                            Ok(n) if n <= len => {
+                                eof = n == 0;
+                                bytes_read = bytes_read
+                                    .checked_add(n as u32)
+                                    .ok_or(GuestMemoryError::InvalidBackendAddress)?;
+                                return Ok(n);
+                            }
+                            Ok(_) => return Err(GuestMemoryError::InvalidBackendAddress),
+                            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                blocked = true;
+                                return Ok(0);
+                            }
+                            Err(error) => return Err(GuestMemoryError::IOError(error)),
+                        }
+                    }
+                },
+            );
+            if result.is_err() {
+                failed = true;
                 break;
             }
-            interrupt.signal_used_queue();
-            input.wait_until_readable(Some(&stopfd));
+            if eof || blocked {
+                break;
+            }
         }
-
-        if stop.load(Ordering::Acquire) {
+        let Ok(mut state) = owner.lock() else {
+            return;
+        };
+        if failed {
+            state.fail(ProviderFault::Worker);
             return;
         }
-    }
-}
-
-fn pop_head_blocking<'mem>(
-    queue: &mut Queue,
-    mem: &'mem RuntimeGuestMemory,
-    interrupt: &InterruptTransport,
-    stop: &AtomicBool,
-) -> Option<DescriptorChain<'mem>> {
-    loop {
-        match queue.pop(mem) {
-            Some(descriptor) => break Some(descriptor),
-            None => {
-                interrupt.signal_used_queue();
-                if stop.load(Ordering::Acquire) {
-                    break None;
+        state.eof = eof;
+        let Some(queue) = state.queue.as_mut() else {
+            state.fail(ProviderFault::QueueCount);
+            return;
+        };
+        if bytes_read == 0 && !eof && capacity {
+            if queue.queue.undo_pop(head_index).is_err() {
+                state.fail(ProviderFault::QueueState);
+                return;
+            }
+        } else {
+            if queue.queue.add_used(&mem, head_index, bytes_read).is_err() {
+                state.fail(ProviderFault::QueueState);
+                return;
+            }
+            match queue.queue.needs_notification(&mem) {
+                Ok(true) if interrupt.try_signal_used_queue().is_err() => {
+                    state.fail(ProviderFault::Notification);
+                    return;
                 }
-                thread::park();
-                log::trace!("rx unparked, queue len {}", queue.len(mem))
+                Err(_) => {
+                    state.fail(ProviderFault::QueueState);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        if eof {
+            if let Err(fault) = control.port_open(port_id, false) {
+                state.fail(fault);
+            }
+            return;
+        }
+        let closed = state.closed;
+        drop(state);
+        if closed {
+            return;
+        }
+        if blocked || (bytes_read == 0 && capacity) {
+            let wait = input
+                .lock()
+                .map_err(|_| ProviderFault::DeviceLock)
+                .and_then(|input| {
+                    input
+                        .wait_until_readable(Some(&stopfd))
+                        .map_err(|_| ProviderFault::Worker)
+                });
+            if let Err(fault) = wait {
+                if let Ok(mut state) = owner.lock() {
+                    state.fail(fault);
+                }
+                return;
             }
         }
     }
-}
-
-#[cfg(not(windows))]
-fn read_to_desc(
-    desc: DescriptorChain,
-    input: &mut (dyn PortInput + Send),
-    eof: &mut bool,
-) -> Result<usize, GuestMemoryError> {
-    desc.mem
-        .try_write_access(desc.len as usize, desc.addr, |_, _, _, target| {
-            match input.read_volatile(target) {
-                Ok(n) => {
-                    if n == 0 {
-                        *eof = true
-                    }
-                    Ok(n)
-                }
-                // We can't return an error otherwise we would not know how many bytes were processed before WouldBlock
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(0),
-                Err(e) => Err(GuestMemoryError::IOError(e)),
-            }
-        })
-}
-
-#[cfg(windows)]
-fn read_to_desc(
-    desc: DescriptorChain,
-    input: &mut (dyn PortInput + Send),
-    eof: &mut bool,
-) -> Result<usize, GuestMemoryError> {
-    // Read into a temp host buffer first and then copy to guest memory.
-    // If we read directly into guest memory, ReadFile would block while holding
-    // a reference to it, which deadlocks WHP vCPUs trying to access that same memory.
-    let mut host_buf = vec![0; desc.len as usize];
-    let bytes_read = match input.read_bytes(&mut host_buf) {
-        Ok(bytes_read) => bytes_read,
-        Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(0),
-        Err(e) => return Err(GuestMemoryError::IOError(e)),
-    };
-    if bytes_read == 0 {
-        *eof = true;
-        return Ok(0);
-    }
-
-    desc.mem.write_slice(&host_buf[..bytes_read], desc.addr)?;
-    Ok(bytes_read)
 }
