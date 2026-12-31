@@ -447,6 +447,11 @@ impl Queue {
         Arc::clone(&self.identity)
     }
 
+    #[cfg(feature = "blk")]
+    pub(crate) fn ownership_fault(&self) -> Option<QueueOwnershipFault> {
+        self.fault
+    }
+
     pub fn record_processing_failure(&mut self) {
         self.record_fault(QueueOwnershipFault::Processing);
     }
