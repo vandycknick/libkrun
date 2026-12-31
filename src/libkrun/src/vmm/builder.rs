@@ -775,6 +775,25 @@ fn measure_qboot_regions(
     Ok((regions, 0u64))
 }
 
+fn set_console(cmdline: &mut Cmdline, console: &str) -> Result<(), StartMicrovmError> {
+    let line = cmdline.as_str();
+    let Some(start) = line
+        .match_indices("console=")
+        .map(|(index, _)| index)
+        .find(|&index| index == 0 || line.as_bytes()[index - 1] == b' ')
+    else {
+        return Ok(cmdline.insert("console", console)?);
+    };
+    let value = start + "console=".len();
+    let end = line[value..].find(' ').map_or(line.len(), |i| value + i);
+    let mut updated = line.to_owned();
+    updated.replace_range(value..end, console);
+    let mut replacement = Cmdline::new(arch::CMDLINE_MAX_SIZE);
+    replacement.insert_str(updated)?;
+    *cmdline = replacement;
+    Ok(())
+}
+
 /// Builds and starts a microVM based on the current Firecracker VmResources configuration.
 pub fn build_microvm(
     vm_resources: &super::resources::VmResources,
@@ -902,18 +921,7 @@ pub fn build_microvm(
     }
 
     if let Some(kernel_console) = &vm_resources.kernel_console {
-        let cmdline = kernel_cmdline.as_str();
-        let console_start_idx = cmdline.find("console=").unwrap();
-        let console_end_idx = cmdline
-            .get(console_start_idx..)
-            .and_then(|s| s.find(" ").map(|i| i + console_start_idx));
-
-        let cmdline = cmdline.replace(
-            &cmdline[console_start_idx..console_end_idx.unwrap()],
-            format!("console={kernel_console}").as_str(),
-        );
-        kernel_cmdline = Cmdline::new(arch::CMDLINE_MAX_SIZE);
-        kernel_cmdline.insert_str(cmdline).unwrap();
+        set_console(&mut kernel_cmdline, kernel_console)?;
     }
 
     // Write the TD-Shim initrd trampoline and firmware sections into guest memory
@@ -2906,8 +2914,24 @@ pub mod tests {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     use std::{env, fs, process};
 
-    use super::*;
+    use crate::vmm::builder::*;
     use crate::vmm::vmm_config::kernel_bundle::KernelBundle;
+
+    #[test]
+    fn console_override_respects_argument_boundaries() {
+        for (original, expected) in [
+            ("console=", "console=ttyS0"),
+            ("quiet console=tty0", "quiet console=ttyS0"),
+            ("console=tty0 quiet", "console=ttyS0 quiet"),
+            ("earlyconsole=tty0", "earlyconsole=tty0 console=ttyS0"),
+            ("console=tty0 console=tty1", "console=ttyS0 console=tty1"),
+        ] {
+            let mut line = Cmdline::new(arch::CMDLINE_MAX_SIZE);
+            line.insert_str(original).unwrap();
+            set_console(&mut line, "ttyS0").unwrap();
+            assert_eq!(line.as_str(), expected);
+        }
+    }
 
     #[cfg(unix)]
     #[test]
