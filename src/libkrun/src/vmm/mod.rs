@@ -640,11 +640,8 @@ impl Vmm {
 impl Subscriber for Vmm {
     /// Handle a read event (EPOLLIN).
     fn process(&mut self, event: &EpollEvent, _: &mut EventManager) {
-        let source = event.fd();
-        let event_set = event.event_set();
-
         #[cfg(any(target_os = "macos", target_os = "linux"))]
-        if source == self.vm_ctl_rx.as_raw_fd() && event_set == EventSet::IN {
+        if event.fd() == self.vm_ctl_rx.as_raw_fd() && event.event_set() == EventSet::IN {
             while let Ok(Some(req)) = self.vm_ctl_rx.try_recv() {
                 let res = match req {
                     VmCtl::Pause => self.pause(),

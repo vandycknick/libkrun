@@ -64,10 +64,10 @@ use crate::virtio::{
     ActivateResult, DeviceQueue, DeviceState, QueueConfig, TYPE_BLOCK, VirtioDevice,
 };
 
-use crate::virtio::{
-    ActivateError, InterruptTransport,
-    block::{DiskFormat, ReadonlyVmdk, RestoreBlockBacking, SyncMode},
-};
+use crate::virtio::block::{DiskFormat, SyncMode};
+#[cfg(unix)]
+use crate::virtio::block::{ReadonlyVmdk, RestoreBlockBacking};
+use crate::virtio::{ActivateError, InterruptTransport};
 
 /// Configuration options for disk caching.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

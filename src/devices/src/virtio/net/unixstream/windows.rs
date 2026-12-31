@@ -3,7 +3,6 @@ use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
 use std::path::PathBuf;
 
 use crate::virtio::RuntimeGuestMemory;
-use vm_memory::{GuestMemory, Permissions};
 use windows_sys::Win32::Networking::WinSock::{
     AF_UNIX, FIONBIO, INVALID_SOCKET, SO_RCVBUF, SO_SNDBUF, SOCK_STREAM, SOCKADDR_UN, SOCKET,
     SOCKET_ERROR, SOL_SOCKET, WSACleanup, WSADATA, WSAEWOULDBLOCK, WSAGetLastError, WSAStartup,
@@ -228,7 +227,7 @@ pub(crate) fn read_frames_to_guest(
         while let Some(current) = descriptor {
             let len = current.len as usize;
             if !current.is_write_only()
-                || !mem.check_range(current.addr, len, Permissions::Write)
+                || mem.validate_range(current.addr, len).is_err()
                 || capacity.checked_add(len).is_none()
             {
                 valid = false;
