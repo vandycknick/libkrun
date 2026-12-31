@@ -7,6 +7,7 @@ use std::fmt::{Display, Formatter};
 use std::io;
 use std::sync::{Arc, Mutex};
 
+use crate::vmm::linux::vstate::VmFdOwner;
 use devices::Bus;
 use devices::pci::{
     BarWindow, ConfigMechanism1, Ecam, PciAddress, PciFunction, PciIntxLine, PciQueueNotifications,
@@ -15,7 +16,7 @@ use devices::pci::{
 use devices::virtio::{
     CreatePciTransportError, VIRTIO_PCI_BAR0_SIZE, VirtioDevice, VirtioPciTransport,
 };
-use kvm_ioctls::{IoEventAddress, NoDatamatch, VmFd};
+use kvm_ioctls::{IoEventAddress, NoDatamatch};
 use utils::eventfd::EventFd;
 #[cfg(test)]
 use vm_memory::GuestMemoryMmap;
@@ -54,7 +55,7 @@ pub struct PciHostManager {
 }
 
 struct KvmPciIntxLine {
-    vm: Arc<VmFd>,
+    vm: Arc<VmFdOwner>,
     gsi: u32,
 }
 
@@ -68,7 +69,7 @@ impl PciIntxLine for KvmPciIntxLine {
 
 /// Registers a function's queue notify addresses as KVM ioeventfds.
 struct KvmQueueNotifications {
-    vm: Arc<VmFd>,
+    vm: Arc<VmFdOwner>,
     events: Vec<(u64, Arc<EventFd>)>,
 }
 
@@ -132,7 +133,7 @@ impl PciHostManager {
 
     pub fn register_virtio_device(
         &mut self,
-        vm: Arc<VmFd>,
+        vm: Arc<VmFdOwner>,
         guest_memory: devices::virtio::RuntimeGuestMemory,
         device: Arc<Mutex<dyn VirtioDevice>>,
     ) -> Result<arch::x86_64::PciFunctionInfo> {
@@ -282,18 +283,18 @@ mod tests {
             )
             .unwrap();
         let first = pci
-            .register_virtio_device(vm.fd_shared(), guest_mem.clone(), dummy_device())
+            .register_virtio_device(vm.fd_owner(), guest_mem.clone(), dummy_device())
             .unwrap();
         let second = pci
-            .register_virtio_device(vm.fd_shared(), guest_mem.clone(), dummy_device())
+            .register_virtio_device(vm.fd_owner(), guest_mem.clone(), dummy_device())
             .unwrap();
         // The third PCI device would land on IRQ_RTC_CMOS and is pushed past
         // it; allocation continues normally afterwards.
         let third = pci
-            .register_virtio_device(vm.fd_shared(), guest_mem.clone(), dummy_device())
+            .register_virtio_device(vm.fd_owner(), guest_mem.clone(), dummy_device())
             .unwrap();
         let fourth = pci
-            .register_virtio_device(vm.fd_shared(), guest_mem, dummy_device())
+            .register_virtio_device(vm.fd_owner(), guest_mem, dummy_device())
             .unwrap();
 
         assert_eq!(mmio_irq, arch::IRQ_BASE);
@@ -316,7 +317,7 @@ mod tests {
         let mut pci = PciHostManager::new(irqs);
 
         let err = pci
-            .register_virtio_device(vm.fd_shared(), guest_mem, dummy_device())
+            .register_virtio_device(vm.fd_owner(), guest_mem, dummy_device())
             .unwrap_err();
         assert!(matches!(err, Error::IrqsExhausted));
     }
