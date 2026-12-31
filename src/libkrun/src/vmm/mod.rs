@@ -17,6 +17,8 @@ pub mod control;
 pub(crate) mod device_manager;
 #[cfg(unix)]
 pub mod execution;
+#[cfg(unix)]
+pub mod memory;
 /// Resource store for configured microVM resources.
 pub mod resources;
 /// Signal handling utilities.
