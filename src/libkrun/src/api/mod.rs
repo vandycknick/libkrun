@@ -1,3 +1,4 @@
+pub mod capabilities;
 pub(crate) mod device_builders;
 pub(crate) mod error;
 #[cfg(feature = "ffi")]
