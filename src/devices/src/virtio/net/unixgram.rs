@@ -52,6 +52,28 @@ pub struct Unixgram {
 }
 
 impl Unixgram {
+    fn validate_endpoint(fd: &OwnedFd) -> Result<(), nix::Error> {
+        if getsockopt(fd, sockopt::SockType)? != SockType::Datagram {
+            return Err(nix::Error::EPROTOTYPE);
+        }
+        let _: UnixAddr = nix::sys::socket::getpeername(fd.as_raw_fd())?;
+        Ok(())
+    }
+
+    pub fn validate_managed(fd: &OwnedFd) -> Result<(), nix::Error> {
+        Self::validate_endpoint(fd)?;
+        let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL)?);
+        if !flags.contains(OFlag::O_NONBLOCK) {
+            return Err(nix::Error::EINVAL);
+        }
+        Ok(())
+    }
+    pub fn prepare_managed(fd: &OwnedFd) -> Result<(), nix::Error> {
+        Self::validate_endpoint(fd)?;
+        let flags = OFlag::from_bits_retain(fcntl(fd, FcntlArg::F_GETFL)?);
+        fcntl(fd, FcntlArg::F_SETFL(flags | OFlag::O_NONBLOCK))?;
+        Ok(())
+    }
     /// Create the backend with a pre-established connection to the userspace network proxy.
     pub fn new(fd: OwnedFd) -> Self {
         // Ensure the socket is in non-blocking mode.
@@ -165,17 +187,20 @@ impl NetBackend for Unixgram {
             write_virtio_net_hdr(buf)
         };
         loop {
-            let frame_length =
-                match recv(self.fd.as_raw_fd(), &mut buf[hdr_len..], MsgFlags::empty()) {
-                    Ok(f) => f,
-                    #[allow(unreachable_patterns)]
-                    Err(nix::Error::EAGAIN | nix::Error::EWOULDBLOCK) => {
-                        return Err(ReadError::NothingRead);
-                    }
-                    Err(e) => {
-                        return Err(ReadError::Internal(e));
-                    }
-                };
+            let frame_length = match recv(
+                self.fd.as_raw_fd(),
+                &mut buf[hdr_len..],
+                MsgFlags::MSG_DONTWAIT,
+            ) {
+                Ok(f) => f,
+                #[allow(unreachable_patterns)]
+                Err(nix::Error::EAGAIN | nix::Error::EWOULDBLOCK) => {
+                    return Err(ReadError::NothingRead);
+                }
+                Err(e) => {
+                    return Err(ReadError::Internal(e));
+                }
+            };
             // The guest would take part of the frame as the header: drop it.
             if self.vnet_hdr && frame_length < VNET_HDR_LEN {
                 warn!("Dropping a {frame_length}-byte frame shorter than the virtio-net header");
@@ -189,7 +214,10 @@ impl NetBackend for Unixgram {
     /// Try to write a frame to the proxy.
     fn write_frame(&mut self, hdr_len: usize, buf: &mut [u8]) -> Result<(), WriteError> {
         let start = if self.vnet_hdr { 0 } else { hdr_len };
-        let ret = match send(self.fd.as_raw_fd(), &buf[start..], MsgFlags::empty()) {
+        let frame = buf
+            .get(start..)
+            .ok_or(WriteError::Internal(nix::Error::EINVAL))?;
+        let ret = match send(self.fd.as_raw_fd(), frame, MsgFlags::MSG_DONTWAIT) {
             Ok(ret) => ret,
             // macOS returns ENOBUFS; Linux returns EAGAIN when the socket buffer is full.
             #[allow(unreachable_patterns)]
@@ -202,6 +230,9 @@ impl NetBackend for Unixgram {
             }
             Err(e) => return Err(WriteError::Internal(e)),
         };
+        if ret != frame.len() {
+            return Err(WriteError::Internal(nix::Error::EIO));
+        }
         if self.retries > 0 {
             info!(
                 "write_frame: socket buffer available after {} retries",

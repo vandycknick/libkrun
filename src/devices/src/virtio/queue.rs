@@ -447,7 +447,7 @@ impl Queue {
         Arc::clone(&self.identity)
     }
 
-    #[cfg(feature = "blk")]
+    #[cfg(any(feature = "blk", all(unix, feature = "net")))]
     pub(crate) fn ownership_fault(&self) -> Option<QueueOwnershipFault> {
         self.fault
     }

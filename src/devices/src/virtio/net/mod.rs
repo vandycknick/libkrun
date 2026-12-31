@@ -12,6 +12,10 @@ pub const NUM_QUEUES: usize = 2;
 pub static QUEUE_CONFIG: [QueueConfig; NUM_QUEUES] = [QueueConfig::new(QUEUE_SIZE); NUM_QUEUES];
 
 mod backend;
+#[cfg(unix)]
+pub mod device;
+#[cfg(windows)]
+#[path = "device_windows.rs"]
 pub mod device;
 #[cfg(target_os = "linux")]
 mod tap;
