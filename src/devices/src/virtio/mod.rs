@@ -27,6 +27,7 @@ pub mod gpu;
 #[cfg(all(unix, feature = "input"))]
 pub mod input;
 pub mod linux_errno;
+mod memory;
 mod mmio;
 #[cfg(feature = "net")]
 pub mod net;
@@ -50,6 +51,7 @@ pub use self::device::*;
 pub use self::fs::*;
 #[cfg(feature = "gpu")]
 pub use self::gpu::*;
+pub use self::memory::RuntimeGuestMemory;
 pub use self::mmio::*;
 #[cfg(feature = "net")]
 pub use self::net::Net;
