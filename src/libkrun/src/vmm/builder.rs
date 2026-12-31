@@ -2662,9 +2662,9 @@ fn create_vcpus_x86_64(
     for cpu_index in 0..vcpu_config.vcpu_count {
         let mut vcpu = Vcpu::new_x86_64(
             cpu_index,
-            vm.fd(),
+            vm.fd_owner(),
             vm.supported_cpuid().clone(),
-            vm.supported_msrs().clone(),
+            vm.raw_msrs().clone(),
             io_bus.clone(),
             exit_evt.try_clone().map_err(Error::EventFd)?,
             #[cfg(feature = "tee")]
@@ -2692,7 +2692,7 @@ fn create_vcpus_aarch64(
     for cpu_index in 0..vcpu_config.vcpu_count {
         let mut vcpu = Vcpu::new_aarch64(
             cpu_index,
-            vm.fd(),
+            vm.fd_owner(),
             exit_evt.try_clone().map_err(Error::EventFd)?,
         )
         .map_err(Error::Vcpu)?;
@@ -2763,7 +2763,7 @@ fn create_vcpus_riscv64(
     for cpu_index in 0..vcpu_config.vcpu_count {
         let mut vcpu = Vcpu::new_riscv64(
             cpu_index,
-            vm.fd(),
+            vm.fd_owner(),
             exit_evt.try_clone().map_err(Error::EventFd)?,
         )
         .map_err(Error::Vcpu)?;

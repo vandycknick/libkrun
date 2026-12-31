@@ -2,9 +2,9 @@ use polly::event_manager::{BarrierGeneration, BarrierKey, OperationId};
 
 use crate::vmm::control::{CpuAck, CpuAckKind, CpuCommand, CpuCommandKind, CpuSubmission};
 
-pub(crate) fn submit_command(
-    sender: &crossbeam_channel::Sender<CpuCommand>,
-    command: CpuCommand,
+pub(crate) fn submit_command<T>(
+    sender: &crossbeam_channel::Sender<T>,
+    command: T,
     kick: impl FnOnce() -> Result<(), String>,
 ) -> CpuSubmission {
     if sender.send(command).is_err() {
