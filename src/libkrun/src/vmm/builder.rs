@@ -2520,25 +2520,10 @@ fn attach_legacy_devices(
             .map_err(StartMicrovmError::Internal)?;
     }
 
-    macro_rules! register_irqfd_evt {
-        ($evt: ident, $index: expr_2021) => {{
-            vm.fd()
-                .register_irqfd(&pio_device_manager.$evt, $index)
-                .map_err(|e| {
-                    Error::LegacyIOBus(device_manager::legacy::Error::EventFd(
-                        io::Error::from_raw_os_error(e.errno()),
-                    ))
-                })
-                .map_err(StartMicrovmError::Internal)?;
-        }};
-    }
-
-    register_irqfd_evt!(com_evt_1, 4);
-    register_irqfd_evt!(com_evt_2, 3);
-    register_irqfd_evt!(com_evt_3, 4);
-    register_irqfd_evt!(com_evt_4, 3);
-    register_irqfd_evt!(kbd_evt, 1);
-    Ok(())
+    mmio_device_manager
+        .register_legacy_irq_routes(vm.fd(), pio_device_manager)
+        .map_err(Error::RegisterMMIODevice)
+        .map_err(StartMicrovmError::Internal)
 }
 
 #[cfg(all(target_arch = "x86_64", target_os = "windows"))]
@@ -2795,6 +2780,7 @@ fn create_vcpus_riscv64(
 #[allow(unused)]
 pub(crate) fn attach_mmio_device(
     vmm: &mut Vmm,
+    #[cfg_attr(windows, allow(unused_variables))] device_id: String,
     intc: IrqChip,
     device: Arc<Mutex<dyn VirtioDevice>>,
 ) -> std::result::Result<(), device_manager::mmio::Error> {
@@ -2805,13 +2791,21 @@ pub(crate) fn attach_mmio_device(
         .device_type();
 
     #[cfg(target_os = "linux")]
-    let (_mmio_base, _irq) =
-        vmm.mmio_device_manager
-            .register_mmio_device(vmm.vm.fd(), memory, intc, device, type_id)?;
+    let (_mmio_base, _irq) = vmm.mmio_device_manager.register_mmio_device(
+        vmm.vm.fd(),
+        memory,
+        intc,
+        device,
+        type_id,
+        device_id,
+    )?;
     #[cfg(any(target_os = "macos", target_os = "windows"))]
-    let (_mmio_base, _irq) = vmm
-        .mmio_device_manager
-        .register_mmio_device(MmioTransport::new(memory, intc, device)?, type_id)?;
+    let (_mmio_base, _irq) = vmm.mmio_device_manager.register_mmio_device(
+        MmioTransport::new(memory, intc, device)?,
+        type_id,
+        #[cfg(unix)]
+        device_id,
+    )?;
 
     Ok(())
 }

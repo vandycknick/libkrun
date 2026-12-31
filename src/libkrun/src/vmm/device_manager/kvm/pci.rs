@@ -280,6 +280,7 @@ mod tests {
                 DummyIrqChip::new().into(),
                 dummy_device(),
                 0,
+                "test".into(),
             )
             .unwrap();
         let first = pci

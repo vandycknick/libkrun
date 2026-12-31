@@ -5,18 +5,24 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
 
+use crate::vmm::device_manager::irq::{IrqAllocator, IrqsExhausted};
+use std::sync::TryLockError;
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Instant;
 use std::{fmt, io};
 
 use devices::DeviceType;
 use devices::fdt::DeviceInfoForFDT;
 use devices::legacy::IrqChip;
 use kernel::cmdline as kernel_cmdline;
-use polly::event_manager::EventManager;
+use polly::event_manager::{BarrierKey, BarrierRequest, EventManager};
 #[cfg(target_arch = "aarch64")]
 use utils::eventfd::EventFd;
 
-use crate::vmm::device_manager::irq::{IrqAllocator, IrqsExhausted};
+use crate::vmm::device_manager::quiescence::{
+    AttachmentIdentity, DeviceQuiescence, LegacyAttachment, LegacyHandle, LegacyKind, ManagerError,
+};
 use crate::vmm::vstate::Vm;
 
 /// Errors for MMIO device manager.
@@ -33,20 +39,30 @@ pub enum Error {
     EventFd(io::Error),
     /// No more IRQs are available.
     IrqsExhausted,
+    Provider(devices::virtio::lifecycle::ProviderFault),
+    DeviceLock,
+    InvalidRestorePosition,
+    BarrierActive,
+    EventManager(polly::event_manager::Error),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match *self {
-            Error::CreateMmioTransport(ref e) => {
+        match self {
+            Error::CreateMmioTransport(e) => {
                 write!(f, "failed to create mmio transport for the device {e}")
             }
-            Error::BusError(ref e) => write!(f, "failed to perform bus operation: {e}"),
-            Error::Cmdline(ref e) => {
+            Error::BusError(e) => write!(f, "failed to perform bus operation: {e}"),
+            Error::Cmdline(e) => {
                 write!(f, "unable to add device to kernel command line: {e}")
             }
-            Error::EventFd(ref e) => write!(f, "failed to create or clone event descriptor: {e}"),
+            Error::EventFd(e) => write!(f, "failed to create or clone event descriptor: {e}"),
             Error::IrqsExhausted => write!(f, "no more IRQs are available"),
+            Error::Provider(e) => write!(f, "failed to bind transport attachment: {e:?}"),
+            Error::DeviceLock => write!(f, "device lock unavailable"),
+            Error::InvalidRestorePosition => write!(f, "invalid restored MMIO address or IRQ"),
+            Error::BarrierActive => write!(f, "device topology is fenced"),
+            Error::EventManager(e) => write!(f, "failed to register device callback: {e:?}"),
         }
     }
 }
@@ -69,17 +85,86 @@ type Result<T> = ::std::result::Result<T, Error>;
 /// It has to be larger than 0x100 (the offset where the configuration space starts from
 /// the beginning of the memory mapped device registers) + the size of the configuration space
 /// Currently hardcoded to 4K.
-const MMIO_LEN: u64 = 0x1000;
+pub(crate) const MMIO_LEN: u64 = 0x1000;
+
+/// HVF publishes synchronously through the retained controller lock, rather than
+/// through a KVM irqfd registration. Pending device/controller bits stay separate.
+pub struct IrqRoute {
+    pub gsi: u32,
+    pub address: u64,
+    source: devices::virtio::MmioInterrupt,
+    fenced: bool,
+}
+
+impl IrqRoute {
+    pub fn source(&self) -> &devices::virtio::MmioInterrupt {
+        &self.source
+    }
+
+    pub fn is_fenced(&self) -> bool {
+        self.fenced
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RouteFault {
+    ForeignBarrier,
+    InvalidTransition,
+    ProducersNotQuiesced,
+    Deadline,
+    ControllerPoisoned,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RouteError {
+    pub key: BarrierKey,
+    pub fault: RouteFault,
+}
+
+impl fmt::Display for RouteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "HVF IRQ route for {:?}: {:?}", self.key, self.fault)
+    }
+}
+
+impl std::error::Error for RouteError {}
 
 /// Manages the complexities of registering a MMIO device.
 pub struct MMIODeviceManager {
     pub bus: devices::Bus,
     mmio_base: u64,
     irqs: IrqAllocator,
+    restore_irq: Option<u32>,
     device_info: Vec<(DeviceType, MMIODeviceInfo)>,
+    pub quiescence: DeviceQuiescence,
+    routes: Vec<IrqRoute>,
+    route_request: Option<BarrierRequest>,
+    route_failure: Option<RouteError>,
+    route_rearming: bool,
 }
 
 impl MMIODeviceManager {
+    pub(crate) fn validate_restore_position(address: u64, irq: u32, last_irq: u32) -> Result<()> {
+        if !(arch::IRQ_BASE..=last_irq).contains(&irq)
+            || address < arch::MMIO_MEM_START
+            || address.checked_add(MMIO_LEN).is_none()
+            || !address.is_multiple_of(MMIO_LEN)
+        {
+            return Err(Error::InvalidRestorePosition);
+        }
+        Ok(())
+    }
+
+    pub fn set_restore_position(&mut self, address: u64, irq: u32) -> Result<()> {
+        if self.route_request.is_some() {
+            return Err(Error::BarrierActive);
+        }
+        Self::validate_restore_position(address, irq, arch::IRQ_MAX)?;
+        self.mmio_base = address;
+        self.restore_irq = Some(irq);
+        Ok(())
+    }
+
     /// Create a new DeviceManager handling mmio devices (virtio net, block).
     pub fn new(mmio_base: &mut u64, irqs: IrqAllocator) -> MMIODeviceManager {
         if cfg!(target_arch = "aarch64") {
@@ -89,9 +174,172 @@ impl MMIODeviceManager {
         MMIODeviceManager {
             mmio_base: *mmio_base,
             irqs,
+            restore_irq: None,
             bus: devices::Bus::new(),
             device_info: Vec::new(),
+            quiescence: DeviceQuiescence::default(),
+            routes: Vec::new(),
+            route_request: None,
+            route_failure: None,
+            route_rearming: false,
         }
+    }
+
+    pub fn irq_routes(&self) -> &[IrqRoute] {
+        &self.routes
+    }
+
+    pub fn preflight_quiesce(&self) -> std::result::Result<(), ManagerError> {
+        self.quiescence.preflight_quiesce()
+    }
+
+    pub fn irq_barrier_key(&self) -> Option<BarrierKey> {
+        self.route_request.map(|request| request.key)
+    }
+
+    /// HVF publication is owner-synchronous and has no in-flight route worker.
+    pub fn poll_irq_cleanup(&mut self) -> bool {
+        true
+    }
+
+    pub fn begin_irq_fence(
+        &mut self,
+        request: BarrierRequest,
+    ) -> std::result::Result<(), RouteError> {
+        if self.route_request.is_some() {
+            return Err(RouteError {
+                key: request.key,
+                fault: RouteFault::InvalidTransition,
+            });
+        }
+        if Instant::now() >= request.deadline {
+            return Err(RouteError {
+                key: request.key,
+                fault: RouteFault::Deadline,
+            });
+        }
+        if !self
+            .quiescence
+            .fully_quiesced(request.key)
+            .map_err(|_| RouteError {
+                key: request.key,
+                fault: RouteFault::ProducersNotQuiesced,
+            })?
+        {
+            return Err(RouteError {
+                key: request.key,
+                fault: RouteFault::ProducersNotQuiesced,
+            });
+        }
+        self.route_request = Some(request);
+        self.route_failure = None;
+        self.route_rearming = false;
+        Ok(())
+    }
+
+    pub fn poll_irq_routes(
+        &mut self,
+        key: BarrierKey,
+    ) -> std::result::Result<Poll<()>, RouteError> {
+        let request = self
+            .route_request
+            .filter(|request| request.key == key)
+            .ok_or(RouteError {
+                key,
+                fault: RouteFault::ForeignBarrier,
+            })?;
+        if self.route_rearming {
+            if Instant::now() >= request.deadline {
+                let error = RouteError {
+                    key,
+                    fault: RouteFault::Deadline,
+                };
+                return Err(*self.route_failure.get_or_insert(error));
+            }
+            if let Some(error) = self.route_failure {
+                return Err(error);
+            }
+            self.route_request = None;
+            self.route_rearming = false;
+            return Ok(Poll::Ready(()));
+        }
+        for route in &mut self.routes {
+            if !route.fenced {
+                match route.source.intc().try_lock() {
+                    Ok(controller) => {
+                        drop(controller);
+                        route.fenced = true;
+                    }
+                    Err(TryLockError::WouldBlock) => {
+                        if Instant::now() >= request.deadline {
+                            let error = RouteError {
+                                key,
+                                fault: RouteFault::Deadline,
+                            };
+                            return Err(*self.route_failure.get_or_insert(error));
+                        }
+                        return Ok(Poll::Pending);
+                    }
+                    Err(TryLockError::Poisoned(_)) => {
+                        let error = RouteError {
+                            key,
+                            fault: RouteFault::ControllerPoisoned,
+                        };
+                        return Err(*self.route_failure.get_or_insert(error));
+                    }
+                }
+            }
+        }
+        if Instant::now() >= request.deadline {
+            let error = RouteError {
+                key,
+                fault: RouteFault::Deadline,
+            };
+            return Err(*self.route_failure.get_or_insert(error));
+        }
+        self.route_failure.map_or(Ok(Poll::Ready(())), Err)
+    }
+
+    pub fn begin_irq_rearm(
+        &mut self,
+        fenced: BarrierKey,
+        request: BarrierRequest,
+    ) -> std::result::Result<(), RouteError> {
+        if self
+            .route_request
+            .is_none_or(|original| original.key != fenced)
+            || request.key.generation != fenced.generation
+            || request.key.operation == fenced.operation
+            || self.route_rearming
+        {
+            return Err(RouteError {
+                key: request.key,
+                fault: RouteFault::ForeignBarrier,
+            });
+        }
+        if self.routes.iter().any(|route| !route.fenced)
+            || self
+                .route_failure
+                .is_some_and(|error| error.fault == RouteFault::ControllerPoisoned)
+        {
+            return Err(RouteError {
+                key: request.key,
+                fault: RouteFault::InvalidTransition,
+            });
+        }
+        if Instant::now() >= request.deadline {
+            return Err(RouteError {
+                key: request.key,
+                fault: RouteFault::Deadline,
+            });
+        }
+        for route in &mut self.routes {
+            route.fenced = false;
+        }
+        self.route_request = Some(request);
+        self.route_rearming = true;
+        self.route_failure = None;
+        Ok(())
     }
 
     /// Register an already created MMIO device to be used via MMIO transport.
@@ -99,14 +347,43 @@ impl MMIODeviceManager {
         &mut self,
         mut mmio_device: devices::virtio::MmioTransport,
         type_id: u32,
+        device_id: String,
     ) -> Result<(u64, u32)> {
-        let irq = self.irqs.alloc()?;
+        if self.route_request.is_some() {
+            return Err(Error::BarrierActive);
+        }
+        let irq = match self.restore_irq.take() {
+            Some(irq) => irq,
+            None => self.irqs.alloc()?,
+        };
 
         mmio_device.set_irq_line(irq);
+        mmio_device
+            .set_attachment_address(self.mmio_base)
+            .map_err(Error::Provider)?;
+        let source = mmio_device.interrupt_transport().clone();
 
+        let device = mmio_device.device();
+        let transport = Arc::new(Mutex::new(mmio_device));
         self.bus
-            .insert(Arc::new(Mutex::new(mmio_device)), self.mmio_base, MMIO_LEN)
+            .insert(transport.clone(), self.mmio_base, MMIO_LEN)
             .map_err(Error::BusError)?;
+        self.routes.push(IrqRoute {
+            gsi: irq,
+            address: self.mmio_base,
+            source,
+            fenced: false,
+        });
+        self.quiescence.retain_transport(
+            AttachmentIdentity {
+                device_type: DeviceType::Virtio(type_id),
+                configured_id: device_id,
+                address: self.mmio_base,
+                irq,
+            },
+            transport,
+            device,
+        );
         let ret = (self.mmio_base, irq);
         self.device_info.push((
             DeviceType::Virtio(type_id),
@@ -133,14 +410,22 @@ impl MMIODeviceManager {
         let irq = self.irqs.alloc()?;
 
         {
-            let mut serial = serial.lock().unwrap();
+            let mut serial = serial.lock().map_err(|_| Error::DeviceLock)?;
             serial.set_intc(intc);
             serial.set_irq_line(irq);
         }
 
         self.bus
-            .insert(serial, self.mmio_base, MMIO_LEN)
+            .insert(serial.clone(), self.mmio_base, MMIO_LEN)
             .map_err(Error::BusError)?;
+        self.quiescence.retain_legacy_device(
+            LegacyAttachment {
+                kind: LegacyKind::Serial,
+                address: self.mmio_base,
+                irq: Some(irq),
+            },
+            LegacyHandle::Serial(serial),
+        );
 
         cmdline
             .insert(
@@ -171,11 +456,21 @@ impl MMIODeviceManager {
 
         // Attaching the RTC device.
         let rtc_evt = EventFd::new(utils::eventfd::EFD_NONBLOCK).map_err(Error::EventFd)?;
-        let device = devices::legacy::RTC::new(rtc_evt.try_clone().map_err(Error::EventFd)?);
+        let device = Arc::new(Mutex::new(devices::legacy::RTC::new(
+            rtc_evt.try_clone().map_err(Error::EventFd)?,
+        )));
 
         self.bus
-            .insert(Arc::new(Mutex::new(device)), self.mmio_base, MMIO_LEN)
+            .insert(device.clone(), self.mmio_base, MMIO_LEN)
             .map_err(Error::BusError)?;
+        self.quiescence.retain_legacy_device(
+            LegacyAttachment {
+                kind: LegacyKind::Rtc,
+                address: self.mmio_base,
+                irq: Some(irq),
+            },
+            LegacyHandle::Rtc(device),
+        );
 
         let ret = self.mmio_base;
         self.device_info.push((
@@ -208,19 +503,29 @@ impl MMIODeviceManager {
             gpio_evt.try_clone().map_err(Error::EventFd)?,
         )));
 
-        event_manager.add_subscriber(gpio.clone()).unwrap();
+        event_manager
+            .add_subscriber(gpio.clone())
+            .map_err(Error::EventManager)?;
 
         let irq = self.irqs.alloc()?;
 
         {
-            let mut gpio = gpio.lock().unwrap();
+            let mut gpio = gpio.lock().map_err(|_| Error::DeviceLock)?;
             gpio.set_intc(intc);
             gpio.set_irq_line(irq);
         }
 
         self.bus
-            .insert(gpio, self.mmio_base, MMIO_LEN)
+            .insert(gpio.clone(), self.mmio_base, MMIO_LEN)
             .map_err(Error::BusError)?;
+        self.quiescence.retain_legacy_device(
+            LegacyAttachment {
+                kind: LegacyKind::Gpio,
+                address: self.mmio_base,
+                irq: Some(irq),
+            },
+            LegacyHandle::Gpio(gpio),
+        );
 
         let ret = self.mmio_base;
         self.device_info.push((
@@ -241,7 +546,7 @@ impl MMIODeviceManager {
     /// Register a MMIO GIC device.
     pub fn register_mmio_gic(&mut self, _vm: &Vm, intc: IrqChip) -> Result<()> {
         let (mmio_addr, mmio_size) = {
-            let intc = intc.lock().unwrap();
+            let intc = intc.lock().map_err(|_| Error::DeviceLock)?;
             (intc.get_mmio_addr(), intc.get_mmio_size())
         };
 
@@ -249,9 +554,17 @@ impl MMIODeviceManager {
         // anything in the guest.
         if mmio_size != 0 {
             self.bus
-                .insert(intc, mmio_addr, mmio_size)
+                .insert(intc.clone(), mmio_addr, mmio_size)
                 .map_err(Error::BusError)?;
         }
+        self.quiescence.retain_legacy_device(
+            LegacyAttachment {
+                kind: LegacyKind::InterruptController,
+                address: mmio_addr,
+                irq: None,
+            },
+            LegacyHandle::InterruptController(intc),
+        );
 
         Ok(())
     }
@@ -286,7 +599,7 @@ impl DeviceInfoForFDT for MMIODeviceInfo {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::vmm::device_manager::hvf::mmio::*;
     use arch;
     use devices::legacy::DummyIrqChip;
     use devices::virtio::{
@@ -311,7 +624,8 @@ mod tests {
                 device,
             )
             .unwrap();
-            let (mmio_base, _irq) = self.register_mmio_device(mmio_device, type_id)?;
+            let (mmio_base, _irq) =
+                self.register_mmio_device(mmio_device, type_id, format!("device-{type_id}"))?;
             Ok(mmio_base)
         }
     }
@@ -508,5 +822,88 @@ mod tests {
         assert_eq!(*device_type, DeviceType::Virtio(0));
         assert_eq!(info.addr, addr);
         assert_eq!(info.irq, arch::IRQ_BASE);
+    }
+    #[test]
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    fn hvf_route_inventory_retains_source_and_refuses_missing_provider() {
+        use crate::vmm::device_manager::quiescence::ManagerFault;
+        use devices::virtio::Fs;
+        use devices::virtio::lifecycle::ProviderFault;
+        use devices::virtio::passthrough::PermissionSemantics;
+        use polly::event_manager::{BarrierGeneration, OperationId};
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let device = Fs::new(
+            "fs0".into(),
+            PermissionSemantics::LinuxComplete,
+            None,
+            false,
+            Vec::new(),
+        )
+        .unwrap();
+        let type_id = device.device_type();
+        let transport = devices::virtio::MmioTransport::new(
+            devices::virtio::RuntimeGuestMemory::untracked(memory).unwrap(),
+            DummyIrqChip::new().into(),
+            Arc::new(Mutex::new(device)),
+        )
+        .unwrap();
+        let source = transport.interrupt_transport().clone();
+        let mut manager = MMIODeviceManager::new(&mut 0xd000_0000, IrqAllocator::new(32, 64, &[]));
+        let (address, irq) = manager
+            .register_mmio_device(transport, type_id, "fs0".into())
+            .unwrap();
+        let route = &manager.irq_routes()[0];
+        assert_eq!(route.address, address);
+        assert_eq!(route.gsi, irq);
+        assert!(route.source().same_binding(&source));
+        assert!(!route.is_fenced());
+        let error = manager.preflight_quiesce().unwrap_err();
+        assert_eq!(error.attachment.unwrap().configured_id, "fs0");
+        assert!(matches!(
+            error.fault,
+            ManagerFault::Provider(ProviderFault::Unsupported)
+        ));
+        let request = BarrierRequest {
+            key: BarrierKey {
+                operation: OperationId(1),
+                generation: BarrierGeneration(1),
+            },
+            deadline: Instant::now() + std::time::Duration::from_secs(10),
+        };
+        assert_eq!(
+            manager.begin_irq_fence(request).unwrap_err().fault,
+            RouteFault::ProducersNotQuiesced
+        );
+        assert!(!manager.irq_routes()[0].is_fenced());
+        assert!(manager.route_request.is_none());
+    }
+
+    #[test]
+    fn restore_position_reuses_metadata_validation_before_changing_the_cursor() {
+        let mut base = arch::MMIO_MEM_START;
+        let mut manager = MMIODeviceManager::new(
+            &mut base,
+            IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, &[]),
+        );
+        let address = base + MMIO_LEN;
+        assert!(
+            MMIODeviceManager::validate_restore_position(address, arch::IRQ_MAX, arch::IRQ_MAX)
+                .is_ok()
+        );
+        manager
+            .set_restore_position(address, arch::IRQ_MAX)
+            .unwrap();
+        for (invalid_address, invalid_irq) in
+            [(address + 1, arch::IRQ_BASE), (address, arch::IRQ_MAX + 1)]
+        {
+            assert!(matches!(
+                manager.set_restore_position(invalid_address, invalid_irq),
+                Err(Error::InvalidRestorePosition)
+            ));
+            assert_eq!(
+                (manager.mmio_base, manager.restore_irq),
+                (address, Some(arch::IRQ_MAX))
+            );
+        }
     }
 }

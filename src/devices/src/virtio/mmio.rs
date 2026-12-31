@@ -298,7 +298,7 @@ impl MmioInterrupt {
         &self.0.event
     }
 
-    pub(crate) fn intc(&self) -> &IrqChip {
+    pub fn intc(&self) -> &IrqChip {
         &self.0.intc
     }
 

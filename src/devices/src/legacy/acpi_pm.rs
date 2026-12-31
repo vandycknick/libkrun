@@ -18,6 +18,10 @@ pub struct AcpiPm {
 }
 
 impl AcpiPm {
+    pub fn is_reset(&self) -> bool {
+        self.sleep_control == 0 && self.sleep_status == 0
+    }
+
     pub fn new(exit_evt: EventFd) -> Self {
         Self {
             sleep_control: 0,
@@ -67,7 +71,7 @@ impl BusDevice for AcpiPm {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::legacy::acpi_pm::*;
     use utils::eventfd::EFD_NONBLOCK;
 
     #[test]

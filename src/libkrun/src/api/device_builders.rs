@@ -111,7 +111,12 @@ pub struct AttachContext<'ctx, 'vmm> {
     #[cfg_attr(any(feature = "tee", feature = "aws-nitro"), allow(dead_code))]
     num_sync_queues: u32,
     register_fn: Box<
-        dyn Fn(&mut Vmm, IrqChip, Arc<Mutex<dyn VirtioDevice>>) -> Result<(), ConfigurationError>
+        dyn Fn(
+                &mut Vmm,
+                String,
+                IrqChip,
+                Arc<Mutex<dyn VirtioDevice>>,
+            ) -> Result<(), ConfigurationError>
             + 'ctx,
     >,
     #[cfg(target_os = "macos")]
@@ -136,8 +141,8 @@ impl<'ctx, 'vmm> AttachContext<'ctx, 'vmm> {
             intc,
             device_index,
             num_sync_queues: u32::from(vcpu_count),
-            register_fn: Box::new(|vmm, intc, device| {
-                attach_mmio_device(vmm, intc, device).map_err(|e| {
+            register_fn: Box::new(|vmm, id, intc, device| {
+                attach_mmio_device(vmm, id, intc, device).map_err(|e| {
                     ConfigurationError::Internal(
                         format!("cannot register the device on the MMIO bus: {e}").into(),
                     )
@@ -167,7 +172,7 @@ impl<'ctx, 'vmm> AttachContext<'ctx, 'vmm> {
             device_index,
             // PCI notifications do not have an inline queue dispatch path.
             num_sync_queues: 0,
-            register_fn: Box::new(|vmm, intc, device| {
+            register_fn: Box::new(|vmm, _, intc, device| {
                 attach_pci_device(vmm, intc, device).map_err(|e| {
                     ConfigurationError::Internal(
                         format!("cannot register the device on the PCI bus: {e}").into(),
@@ -188,7 +193,21 @@ impl<'ctx, 'vmm> AttachContext<'ctx, 'vmm> {
         &mut self,
         device: Arc<Mutex<dyn VirtioDevice>>,
     ) -> Result<(), ConfigurationError> {
-        (self.register_fn)(self.vmm, self.intc.clone(), device)
+        let name = device
+            .try_lock()
+            .map_err(|_| {
+                ConfigurationError::Internal("device unavailable during registration".into())
+            })?
+            .device_name()
+            .to_owned();
+        self.register_named(name, device)
+    }
+    fn register_named(
+        &mut self,
+        id: String,
+        device: Arc<Mutex<dyn VirtioDevice>>,
+    ) -> Result<(), ConfigurationError> {
+        (self.register_fn)(self.vmm, id, self.intc.clone(), device)
     }
 
     /// Subscribe a device to the event loop for epoll-based I/O.
@@ -1610,7 +1629,7 @@ impl<'vmm> AttachDevice<'vmm> for ConsoleDevice<'vmm> {
         #[cfg(target_os = "linux")]
         ctx.register_sigwinch(console_dev.lock().unwrap().get_sigwinch_fd())?;
 
-        ctx.register(console_dev)?;
+        ctx.register_named(format!("hvc{}", ctx.device_index()), console_dev)?;
 
         for fd in self.tty_fds {
             ctx.setup_terminal_raw_mode(fd);
@@ -2079,8 +2098,9 @@ impl<'vmm> AttachDevice<'vmm> for BlockDevice {
         )
         .map_err(os_error("create the block device"))?;
 
+        let id = block.id().clone();
         let inner = Arc::new(Mutex::new(block));
-        ctx.register(inner)
+        ctx.register_named(id, inner)
     }
 }
 
@@ -2296,7 +2316,13 @@ impl<'vmm> AttachDevice<'vmm> for NetDevice {
         self: Box<Self>,
         ctx: &mut AttachContext<'_, 'vmm>,
     ) -> Result<(), ConfigurationError> {
-        ctx.register(self.inner)
+        let id = self
+            .inner
+            .try_lock()
+            .map_err(|_| ConfigurationError::Internal("net device unavailable".into()))?
+            .id()
+            .to_owned();
+        ctx.register_named(id, self.inner)
     }
 }
 
