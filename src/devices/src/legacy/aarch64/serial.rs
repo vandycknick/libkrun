@@ -92,9 +92,78 @@ pub struct Serial {
     input: Option<Box<dyn ReadableFd + Send>>,
     intc: Option<IrqChip>,
     irq_line: Option<u32>,
+    input_closed: bool,
+    state_fault: bool,
 }
 
 impl Serial {
+    pub fn preflight_state(&self) -> std::result::Result<(), utils::state::Error> {
+        if self.state_fault {
+            return Err(utils::state::Error::Invalid("PL011 terminality fault"));
+        }
+        if self.read_fifo.len() > crate::legacy::state::MAX_SERIAL_INPUT {
+            return Err(utils::state::Error::Limit);
+        }
+        Ok(())
+    }
+
+    pub fn capture_state(
+        &self,
+    ) -> std::result::Result<crate::legacy::state::Pl011State, utils::state::Error> {
+        use crate::legacy::state::Pl011State;
+        self.preflight_state()?;
+        Ok(Pl011State {
+            flags: self.flags,
+            lcr: self.lcr,
+            rsr: self.rsr,
+            cr: self.cr,
+            dmacr: self.dmacr,
+            debug: self.debug,
+            interrupt_enabled: self.int_enabled,
+            interrupt_level: self.int_level,
+            ilpr: self.ilpr,
+            ibrd: self.ibrd,
+            fbrd: self.fbrd,
+            ifl: self.ifl,
+            read_count: self.read_count,
+            read_trigger: self.read_trigger,
+            input: self.read_fifo.iter().copied().collect(),
+            has_input: self.input.is_some(),
+            has_output: self.out.is_some(),
+            input_closed: self.input_closed,
+        })
+    }
+
+    pub fn install_state(
+        &mut self,
+        state: &crate::legacy::state::Pl011State,
+    ) -> std::result::Result<(), utils::state::Error> {
+        if state.input.len() > crate::legacy::state::MAX_SERIAL_INPUT
+            || state.read_trigger != 1
+            || state.has_input != self.input.is_some()
+            || state.has_output != self.out.is_some()
+        {
+            return Err(utils::state::Error::Invalid("PL011 endpoint or FIFO"));
+        }
+        self.flags = state.flags;
+        self.lcr = state.lcr;
+        self.rsr = state.rsr;
+        self.cr = state.cr;
+        self.dmacr = state.dmacr;
+        self.debug = state.debug;
+        self.int_enabled = state.interrupt_enabled;
+        self.int_level = state.interrupt_level;
+        self.ilpr = state.ilpr;
+        self.ibrd = state.ibrd;
+        self.fbrd = state.fbrd;
+        self.ifl = state.ifl;
+        self.read_count = state.read_count;
+        self.read_trigger = state.read_trigger;
+        self.read_fifo = state.input.iter().copied().collect();
+        self.input_closed = state.input_closed;
+        Ok(())
+    }
+
     /// Constructs an AMBA PL011 UART device.
     pub fn new(
         interrupt_evt: EventFd,
@@ -156,6 +225,8 @@ impl Serial {
             input,
             intc: None,
             irq_line: None,
+            input_closed: false,
+            state_fault: false,
         }
     }
 
@@ -307,12 +378,19 @@ impl Serial {
     }
 
     fn trigger_interrupt(&mut self) -> result::Result<(), DeviceError> {
-        if let Some(intc) = &self.intc {
+        let result = if let Some(intc) = &self.intc {
             intc.lock()
-                .unwrap()
-                .set_irq(self.irq_line, Some(&self.interrupt_evt))?;
+                .map_err(|_| {
+                    DeviceError::IoError(io::Error::other("poisoned PL011 interrupt controller"))
+                })
+                .and_then(|intc| intc.set_irq(self.irq_line, Some(&self.interrupt_evt)))
+        } else {
+            Ok(())
+        };
+        if result.is_err() {
+            self.state_fault = true;
         }
-        Ok(())
+        result
     }
 }
 
@@ -376,6 +454,7 @@ impl BusDevice for Serial {
         if data.len() <= 4 {
             let v = read_le_u32(data);
             if let Err(e) = self.handle_write(offset, v) {
+                self.state_fault = true;
                 warn!("Failed to write to PL011 device: {e}");
             }
         } else {
@@ -391,6 +470,9 @@ impl BusDevice for Serial {
 impl Subscriber for Serial {
     /// Handle a read event (EPOLLIN) or a hang-up on the serial input fd.
     fn process(&mut self, event: &EpollEvent, event_manager: &mut EventManager) {
+        if self.input_closed {
+            return;
+        }
         let source = event.fd();
         let event_set = event.event_set();
 
@@ -419,14 +501,19 @@ impl Subscriber for Serial {
                             io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
                         ) => {}
                     Err(e) => {
+                        self.state_fault = true;
                         warn!("error while reading stdin: {e:?}");
                         closed = true;
                     }
                 }
             }
             // A closed input stays readable, so a level-triggered poll would report it forever.
-            if closed && let Err(e) = event_manager.unregister(source) {
-                warn!("Failed to unregister serial input: {e:?}");
+            if closed {
+                self.input_closed = true;
+                if let Err(e) = event_manager.unregister(source) {
+                    self.state_fault = true;
+                    warn!("Failed to unregister serial input: {e:?}");
+                }
             }
         }
     }
@@ -434,6 +521,9 @@ impl Subscriber for Serial {
     /// Initial registration of pollable objects.
     /// If serial input is present, register the serial input FD as readable.
     fn interest_list(&self) -> Vec<EpollEvent> {
+        if self.input_closed {
+            return Vec::new();
+        }
         match &self.input {
             Some(input) => vec![EpollEvent::new(EventSet::IN, input.as_raw_fd() as u64)],
             None => vec![],
@@ -475,6 +565,10 @@ mod tests {
         serial.lock().unwrap().read(0, UARTDR << 2, &mut data);
         assert_eq!(data[0], b'a');
 
+        let device = serial.lock().unwrap();
+        assert!(device.capture_state().unwrap().input_closed);
+        assert!(device.interest_list().is_empty());
+        drop(device);
         assert!(evmgr.unregister(input_fd).is_err());
         assert_eq!(evmgr.run_with_timeout(50).unwrap(), 0);
     }
