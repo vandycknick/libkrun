@@ -2858,6 +2858,48 @@ fn resolve_parent_dirs<'vmm, 'b>(
     Ok(current)
 }
 
+#[cfg(all(unix, not(feature = "tee")))]
+#[derive(Clone)]
+pub(crate) struct BalloonBinding {
+    balloon: Arc<Mutex<devices::virtio::native_balloon::Balloon>>,
+}
+
+#[cfg(unix)]
+#[derive(Clone)]
+pub(crate) struct GenerationBinding {
+    inner: Arc<Mutex<devices::virtio::generation::Generation>>,
+}
+
+#[cfg(unix)]
+impl GenerationBinding {
+    pub(crate) fn new(inner: Arc<Mutex<devices::virtio::generation::Generation>>) -> Self {
+        Self { inner }
+    }
+
+    pub(crate) fn matches(&self, resource: &Arc<Mutex<dyn VirtioDevice>>) -> bool {
+        Arc::as_ptr(&self.inner) as *const () == Arc::as_ptr(resource) as *const ()
+    }
+
+    pub(crate) fn fail(&self, cause: devices::virtio::generation::GenerationFailure) {
+        let mut device = match self.inner.lock() {
+            Ok(device) => device,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        device.fail_attempt(cause);
+    }
+
+    pub(crate) fn with<T>(
+        &self,
+        action: impl FnOnce(&mut devices::virtio::generation::Generation) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let mut device = self
+            .inner
+            .try_lock()
+            .map_err(|_| "generation device lock unavailable")?;
+        action(&mut device)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::api::device_builders::*;

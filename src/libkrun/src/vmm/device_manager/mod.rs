@@ -7,6 +7,8 @@
 
 /// Interrupt line allocation shared by the device managers.
 pub mod irq;
+#[cfg(unix)]
+pub mod quiescence;
 
 /// Legacy Device Manager.
 pub mod legacy;

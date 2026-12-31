@@ -10,9 +10,11 @@
 //! machine (microVM).
 //#![deny(missing_docs)]
 
-/// Handles setup and initialization a `Vmm` object.
+/// Handles setup and initialization of a `Vmm`.
 pub mod builder;
 pub(crate) mod device_manager;
+#[cfg(unix)]
+pub mod execution;
 /// Resource store for configured microVM resources.
 pub mod resources;
 /// Signal handling utilities.
