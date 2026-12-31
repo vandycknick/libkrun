@@ -4,8 +4,9 @@ use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::Instant;
 
-use crate::vmm::control::{BarrierKey, ControlFailure, PauseToken};
-use crate::vmm::execution::StateBinding;
+use crate::vmm::control::{BarrierKey, ControlFailure, ControlState, PauseToken};
+use crate::vmm::execution::{ExecutionLane, StateBinding};
+use crate::vmm::managed::ManagedVmm;
 use crate::vmm::memory::image::{
     AdmittedRamImage, RamCaptureIdentity, RamCaptureMode, RamCaptureReceipt, RamHashSelection,
     RamIdentityAnchor, RamIdentityGeneration, RamIdentityPolicy, RamImageError, RamImageFailure,
@@ -812,9 +813,599 @@ fn select_full(
     }
 }
 
+impl ManagedVmm {
+    pub(crate) fn memory_layout(&self) -> Result<Arc<ValidatedRamLayout>, RamImageError> {
+        if self.memory_domain.tracking_mode() != Some(TrackingMode::Capture) {
+            return Err(RamImageError::Authority(MemoryError::State));
+        }
+        let lane = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+            ExecutionLane::KvmX86
+        } else if cfg!(target_os = "linux") {
+            ExecutionLane::KvmArm64
+        } else {
+            ExecutionLane::HvfArm64
+        };
+        if let Some(layout) = self.memory.layout.get() {
+            layout.validate_source(
+                self.memory_domain.layout(),
+                &self.core.arch_memory_info,
+                lane,
+            )?;
+            return Ok(layout.clone());
+        }
+        let layout = Arc::new(ValidatedRamLayout::from_registered(
+            self.memory_domain.layout(),
+            &self.core.arch_memory_info,
+            lane,
+        )?);
+        let _ = self.memory.layout.set(layout.clone());
+        Ok(self.memory.layout.get().cloned().unwrap_or(layout))
+    }
+    #[cfg(native_device_driver)]
+    pub(crate) fn baseline_token(&self) -> Option<BaselineToken> {
+        self.memory.baseline_token()
+    }
+    fn paused_memory_key(&self, token: &PauseToken) -> Result<BarrierKey, CaptureError> {
+        if !matches!(&self.control.state, ControlState::Paused(current) if current == token)
+            || self.memory.pause.as_ref() != Some(token)
+        {
+            return Err(CaptureError::InvalidPause);
+        }
+        let key = self.memory.key.ok_or(CaptureError::InvalidPause)?;
+        self.memory.validate_ready(key)?;
+        Ok(key)
+    }
+    fn memory_capture_binding(
+        &self,
+        key: BarrierKey,
+        layout: &ValidatedRamLayout,
+    ) -> Result<&StateBinding, CaptureError> {
+        if self.execution.failed_install
+            || !self.control.cpus.reconciled()
+            || !self
+                .execution
+                .retained
+                .as_ref()
+                .is_some_and(|cut| cut.key == key)
+        {
+            return Err(CaptureError::Execution);
+        }
+        let envelope = self
+            .execution
+            .envelope
+            .as_ref()
+            .ok_or(CaptureError::Execution)?;
+        if envelope.page_granule != self.memory_domain.layout().granule()
+            || envelope.memory_regions.len() != self.memory_domain.layout().regions().len()
+            || envelope
+                .memory_regions
+                .iter()
+                .zip(self.memory_domain.layout().regions())
+                .any(|(saved, actual)| *saved != actual.guest_range())
+            || envelope.binding.pause_generation != key.generation.0
+            || self.execution.binding.as_ref() != Some(&envelope.binding)
+            || self
+                .memory
+                .layout
+                .get()
+                .is_none_or(|prepared| prepared.canonical_bytes() != layout.canonical_bytes())
+        {
+            return Err(CaptureError::Execution);
+        }
+        Ok(&envelope.binding)
+    }
+    fn validate_attempt_binding(
+        &self,
+        key: BarrierKey,
+        id: &AttemptId,
+    ) -> Result<(), CaptureError> {
+        let attempt = self
+            .memory
+            .attempt
+            .as_ref()
+            .filter(|attempt| attempt.id == *id && attempt.key == key)
+            .ok_or(CaptureError::InvalidAttempt)?;
+        let layout = self.memory_layout()?;
+        if self.memory_capture_binding(key, &layout)? != &attempt.binding {
+            return Err(CaptureError::Execution);
+        }
+        Ok(())
+    }
+    pub(crate) fn begin_memory_capture(
+        &mut self,
+        pause: &PauseToken,
+        request: RamCaptureRequest<'_>,
+        identity_policy: RamIdentityPolicy,
+    ) -> Result<AttemptId, CaptureError> {
+        let key = self.paused_memory_key(pause)?;
+        let layout = self.memory_layout()?;
+        let binding = self.memory_capture_binding(key, &layout)?.clone();
+        self.memory
+            .begin_attempt(key, request, identity_policy, binding, layout)
+    }
+    pub(crate) fn write_memory_capture(
+        &mut self,
+        pause: &PauseToken,
+        attempt: &AttemptId,
+        output: RamOutputFiles,
+        deadline: Instant,
+    ) -> Result<CompletedCandidate, CaptureError> {
+        let key = self.paused_memory_key(pause)?;
+        self.validate_attempt_binding(key, attempt)?;
+        self.memory.write_attempt(key, attempt, output, deadline)
+    }
+    pub(crate) fn accept_memory(
+        &mut self,
+        pause: &PauseToken,
+        candidate: CompletedCandidate,
+        image: Arc<AdmittedRamImage>,
+    ) -> Result<BaselineToken, CaptureError> {
+        let key = self.paused_memory_key(pause)?;
+        self.validate_attempt_binding(key, &candidate.id)?;
+        self.memory.accept_attempt(key, candidate, image)
+    }
+    pub(crate) fn abandon_memory(
+        &mut self,
+        pause: &PauseToken,
+        attempt: &AttemptId,
+    ) -> Result<(), CaptureError> {
+        let key = self.paused_memory_key(pause)?;
+        self.memory.abandon_attempt(key, attempt)
+    }
+    #[cfg(any(feature = "native-execution-probe", feature = "native-device-probe"))]
+    fn diagnostic_memory_key(&self, key: BarrierKey) -> Result<(), CaptureError> {
+        if self.execution.failed_install || !self.control.cpus.reconciled() {
+            return Err(CaptureError::Execution);
+        }
+        let prepared = matches!(self.control.state, ControlState::RestorePrepared { key: current } if current == key)
+            && !self.control.cpus.release_may_have_run();
+        let fixture = cfg!(feature = "native-execution-probe")
+            && !self.core.mmio_device_manager.quiescence.has_transports()
+            && self
+                .core
+                .mmio_device_manager
+                .quiescence
+                .legacy_attachments()
+                .is_empty()
+            && self.control.cpus.captured_at(key);
+        if !prepared && !fixture {
+            return Err(CaptureError::InvalidPause);
+        }
+        self.memory.validate_ready(key)?;
+        Ok(())
+    }
+    #[cfg(any(feature = "native-execution-probe", feature = "native-device-probe"))]
+    pub(crate) fn diagnostic_begin_memory_capture(
+        &mut self,
+        key: BarrierKey,
+        request: RamCaptureRequest<'_>,
+        identity_policy: RamIdentityPolicy,
+    ) -> Result<AttemptId, CaptureError> {
+        self.diagnostic_memory_key(key)?;
+        let layout = self.memory_layout()?;
+        let binding = self.memory_capture_binding(key, &layout)?.clone();
+        self.memory
+            .begin_attempt(key, request, identity_policy, binding, layout)
+    }
+    #[cfg(any(feature = "native-execution-probe", feature = "native-device-probe"))]
+    pub(crate) fn diagnostic_write_memory_capture(
+        &mut self,
+        key: BarrierKey,
+        attempt: &AttemptId,
+        output: RamOutputFiles,
+        deadline: Instant,
+    ) -> Result<CompletedCandidate, CaptureError> {
+        self.diagnostic_memory_key(key)?;
+        self.validate_attempt_binding(key, attempt)?;
+        self.memory.write_attempt(key, attempt, output, deadline)
+    }
+    #[cfg(any(feature = "native-execution-probe", feature = "native-device-probe"))]
+    pub(crate) fn diagnostic_accept_memory(
+        &mut self,
+        key: BarrierKey,
+        candidate: CompletedCandidate,
+        image: Arc<AdmittedRamImage>,
+    ) -> Result<BaselineToken, CaptureError> {
+        self.diagnostic_memory_key(key)?;
+        self.validate_attempt_binding(key, &candidate.id)?;
+        self.memory.accept_attempt(key, candidate, image)
+    }
+    #[cfg(any(feature = "native-execution-probe", feature = "native-device-probe"))]
+    pub(crate) fn diagnostic_abandon_memory(
+        &mut self,
+        key: BarrierKey,
+        attempt: &AttemptId,
+    ) -> Result<(), CaptureError> {
+        self.diagnostic_memory_key(key)?;
+        self.memory.abandon_attempt(key, attempt)
+    }
+    #[cfg(any(feature = "native-execution-probe", feature = "native-device-probe"))]
+    pub(crate) fn diagnostic_memory_dirty_pages(
+        &self,
+        key: BarrierKey,
+    ) -> Result<&DirtyPageMap, CaptureError> {
+        self.diagnostic_memory_key(key)?;
+        self.memory
+            .pending
+            .as_ref()
+            .ok_or(CaptureError::Memory(MemoryError::State))
+    }
+    #[cfg(native_device_driver)]
+    pub fn memory_dirty_pages(&self, token: &PauseToken) -> Result<&DirtyPageMap, String> {
+        self.paused_memory_key(token)
+            .map_err(|error| error.to_string())?;
+        self.memory
+            .pending
+            .as_ref()
+            .ok_or("memory tracking disabled".into())
+    }
+    #[cfg(any(test, not(feature = "tee")))]
+    pub(crate) fn finalize_source_memory(
+        &mut self,
+        structural_lane: bool,
+    ) -> Result<(), crate::vmm::Error> {
+        #[cfg(not(feature = "tee"))]
+        {
+            use crate::vmm::device_manager::quiescence::ManagerFault;
+            use devices::virtio::lifecycle::ProviderFault;
+            let mut eligible = structural_lane
+                && !self.memory_domain.external_mapping_exported()
+                && self.memory_domain.layout().validate_capture().is_ok()
+                && cfg!(any(target_arch = "x86_64", target_arch = "aarch64"));
+            if eligible {
+                let controller = self.execution_controller.try_lock().map_err(|error| {
+                    crate::vmm::Error::Control(ControlFailure::Participant(error.to_string()))
+                })?;
+                eligible = controller.execution_state_supported();
+            }
+            if eligible {
+                match self.core.mmio_device_manager.preflight_quiesce() {
+                    Ok(()) => {}
+                    Err(error)
+                        if matches!(
+                            error.fault,
+                            ManagerFault::Provider(ProviderFault::Unsupported)
+                                | ManagerFault::MissingLegacyProvider(_)
+                        ) =>
+                    {
+                        eligible = false
+                    }
+                    Err(error) => {
+                        return Err(crate::vmm::Error::Control(ControlFailure::Participant(
+                            error.to_string(),
+                        )));
+                    }
+                }
+            }
+            if eligible {
+                let epoch = self
+                    .core
+                    .vm
+                    .arm_initial(
+                        self.memory
+                            .construction
+                            .as_ref()
+                            .ok_or(crate::vmm::Error::Memory(MemoryError::State))?,
+                    )
+                    .map_err(crate::vmm::Error::DirtyMemory)?;
+                return self
+                    .memory
+                    .finish_tracked(epoch)
+                    .map_err(crate::vmm::Error::Memory);
+            }
+        }
+        #[cfg(feature = "tee")]
+        let _ = structural_lane;
+        self.memory
+            .finish_untracked()
+            .map_err(crate::vmm::Error::Memory)
+    }
+    #[cfg(not(feature = "tee"))]
+    pub(crate) fn finish_memory_cut(&mut self, key: BarrierKey) -> Result<bool, ControlFailure> {
+        if self.memory.key != Some(key) {
+            return Err(ControlFailure::Memory(MemoryError::Authority));
+        }
+        if let Some(failure) = self.memory.tracking_failure {
+            return Err(ControlFailure::DirtyMemory(failure));
+        }
+        if self.memory.cut.is_some() {
+            return self
+                .memory
+                .validate_ready(key)
+                .map(|()| true)
+                .map_err(ControlFailure::Memory);
+        }
+        if !self.control.cpus.reconciled() {
+            return Ok(false);
+        }
+        self.memory.retire_native();
+        let drained = self
+            .memory
+            .drained
+            .as_ref()
+            .ok_or(ControlFailure::Memory(MemoryError::State))?;
+        match self.memory.control.poll_native_drained(drained) {
+            Poll::Pending => return Ok(false),
+            Poll::Ready(result) => result.map_err(ControlFailure::Memory)?,
+        }
+        let cut = self
+            .memory
+            .control
+            .seal(drained)
+            .map_err(ControlFailure::Memory)?;
+        self.memory.cut = Some(cut);
+        let cut = self
+            .memory
+            .cut
+            .as_ref()
+            .ok_or(ControlFailure::Memory(MemoryError::State))?;
+        let pending = self
+            .memory
+            .pending
+            .as_mut()
+            .ok_or(ControlFailure::Memory(MemoryError::State))?;
+        self.memory
+            .control
+            .drain_host_dirty(cut, pending)
+            .map_err(ControlFailure::Memory)?;
+        let next = self
+            .core
+            .vm
+            .collect_cpu_dirty(cut, pending)
+            .and_then(|harvest| self.core.vm.rearm_cpu_dirty(cut, harvest));
+        match next {
+            Ok(next) => {
+                self.memory.next = Some(next);
+                Ok(true)
+            }
+            Err(error) => {
+                if error.effect != DirtyEffect::PreEffectRefusal {
+                    self.memory_domain.invalidate_coverage();
+                }
+                self.memory.tracking_failure = Some(error);
+                Err(ControlFailure::DirtyMemory(error))
+            }
+        }
+    }
+    #[cfg(feature = "tee")]
+    pub(crate) fn finish_memory_cut(&mut self, _key: BarrierKey) -> Result<bool, ControlFailure> {
+        Err(ControlFailure::Unsupported(
+            "tracked memory is unsupported for confidential VMs".into(),
+        ))
+    }
+    #[cfg(not(feature = "tee"))]
+    pub(crate) fn recover_memory_cut(&mut self, key: BarrierKey) -> Result<bool, CaptureError> {
+        let failure = self
+            .memory
+            .tracking_failure
+            .ok_or(CaptureError::InvalidAttempt)?;
+        if failure.effect == DirtyEffect::PreEffectRefusal
+            || self.execution.failed_install
+            || self.memory.has_attempt()
+            || !self.control.cpus.reconciled()
+            || !self.control.cpus.captured_at(key)
+            || !matches!(self.control.state, ControlState::Pausing { key: current, failed: true } if current == key)
+            || !self
+                .execution
+                .retained
+                .as_ref()
+                .is_some_and(|cut| cut.key == key)
+        {
+            return Err(CaptureError::Execution);
+        }
+        let active = self
+            .control
+            .active
+            .as_ref()
+            .filter(|active| {
+                active.original == key
+                    && active.phase == crate::vmm::control::Phase::Cut
+                    && active.failed
+            })
+            .ok_or(CaptureError::Execution)?;
+        let owner = active.owner;
+        if self.memory.key != Some(key) {
+            return Err(CaptureError::InvalidAttempt);
+        }
+        let cut = self.memory.cut.as_ref().ok_or(MemoryError::State)?;
+        self.memory.control.validate_cut(cut)?;
+        let pending = self.memory.pending.as_mut().ok_or(MemoryError::State)?;
+        let next = self
+            .core
+            .vm
+            .reestablish_cpu_dirty(cut, pending)
+            .map_err(|error| {
+                self.memory.tracking_failure = Some(error);
+                CaptureError::Tracking(error)
+            })?;
+        self.memory.finish_tracking_recovery(key, next)?;
+        let token = self.control.token(key, owner);
+        self.memory.bind_pause(key, &token)?;
+        self.control.state = ControlState::Paused(token);
+        if let Some(active) = self.control.active.as_mut() {
+            active.failed = false;
+        }
+        Ok(true)
+    }
+    #[cfg(all(
+        feature = "native-device-probe",
+        not(feature = "tee"),
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    pub(crate) fn diagnostic_fail_next_memory_harvest(&mut self) -> Result<u32, CaptureError> {
+        if self.control.state != ControlState::Running
+            || self.control.active.is_some()
+            || self.execution.failed_install
+            || self.memory.has_attempt()
+            || self.memory.has_closing()
+            || self.memory_domain.tracking_mode() != Some(TrackingMode::Capture)
+        {
+            return Err(CaptureError::Execution);
+        }
+        let permit = self.memory.control.runtime_native_effects()?;
+        self.core
+            .vm
+            .arm_cpu_dirty_get_fault(&permit)
+            .map_err(CaptureError::Tracking)
+    }
+    #[cfg(all(
+        feature = "native-device-probe",
+        not(feature = "tee"),
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    pub(crate) fn diagnostic_recover_memory_cut(&mut self) -> Result<PauseToken, CaptureError> {
+        let key = match self.control.state {
+            ControlState::Pausing { key, failed: true } => key,
+            _ => return Err(CaptureError::InvalidPause),
+        };
+        self.recover_memory_cut(key)?;
+        self.memory.pause.clone().ok_or(CaptureError::InvalidPause)
+    }
+    #[cfg(all(
+        feature = "native-device-probe",
+        not(feature = "tee"),
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    pub(crate) fn diagnostic_memory_recovery_observation(
+        &self,
+    ) -> Option<&crate::vmm::linux::vstate::CpuDirtyRecoveryObservation> {
+        self.core.vm.cpu_dirty_recovery_observation()
+    }
+    #[cfg(all(
+        feature = "native-device-probe",
+        not(feature = "tee"),
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    pub(crate) fn diagnostic_memory_coverage_valid(&self) -> bool {
+        self.memory_domain.coverage_valid()
+    }
+    #[cfg(all(
+        feature = "native-device-probe",
+        not(feature = "tee"),
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    pub(crate) fn diagnostic_memory_full_required(&self) -> bool {
+        let token = self
+            .memory
+            .baseline
+            .as_ref()
+            .map(|baseline| &baseline.token);
+        let Some(pending) = self.memory.pending.as_ref() else {
+            return true;
+        };
+        select_full(
+            RamCaptureRequest::Incremental {
+                baseline: token,
+                crossover: DirtyCrossoverPercent::default(),
+            },
+            token,
+            self.memory_domain.coverage_valid(),
+            pending.count(),
+            pending.page_count(),
+        )
+        .is_some()
+    }
+    #[cfg(all(
+        feature = "native-device-probe",
+        not(feature = "tee"),
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    pub(crate) fn diagnostic_memory_tracking_failure(&self) -> Option<DirtyFailure> {
+        self.memory.tracking_failure
+    }
+    pub(crate) fn reopen_memory_for_resume(
+        &mut self,
+        key: BarrierKey,
+    ) -> Result<bool, ControlFailure> {
+        if self.memory.has_attempt() {
+            return Err(ControlFailure::Busy);
+        }
+        if self.memory_domain.tracking_mode() != Some(TrackingMode::Capture) {
+            return Err(ControlFailure::Memory(MemoryError::State));
+        }
+        if self.memory.key.is_some() {
+            // Cancellation after an uncertain GET must restore actual tracking
+            // before reopening writers. It does not restore coverage validity or
+            // retire the pending union: the next accepted image must be full.
+            #[cfg(not(feature = "tee"))]
+            if self
+                .memory
+                .tracking_failure
+                .as_ref()
+                .is_some_and(|failure| failure.effect != DirtyEffect::PreEffectRefusal)
+            {
+                if self.memory.key != Some(key)
+                    || !self.control.cpus.reconciled()
+                    || !self.control.cpus.captured_at(key)
+                    || !self
+                        .execution
+                        .retained
+                        .as_ref()
+                        .is_some_and(|cut| cut.key == key)
+                {
+                    return Err(ControlFailure::Memory(MemoryError::Authority));
+                }
+                let cut = self
+                    .memory
+                    .cut
+                    .as_ref()
+                    .ok_or(ControlFailure::Memory(MemoryError::State))?;
+                self.memory
+                    .control
+                    .validate_cut(cut)
+                    .map_err(ControlFailure::Memory)?;
+                let pending = self
+                    .memory
+                    .pending
+                    .as_mut()
+                    .ok_or(ControlFailure::Memory(MemoryError::State))?;
+                let next = self
+                    .core
+                    .vm
+                    .reestablish_cpu_dirty(cut, pending)
+                    .map_err(ControlFailure::DirtyMemory)?;
+                self.memory
+                    .finish_tracking_recovery(key, next)
+                    .map_err(ControlFailure::Memory)?;
+            }
+            if self.memory.next.is_none() && !self.finish_memory_cut(key)? {
+                return Ok(false);
+            }
+            self.memory.reopen(key)?;
+        }
+        self.memory
+            .begin_runtime_native()
+            .map_err(ControlFailure::Memory)?;
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn runtime_memory_for_test(
+    memory: vm_memory::GuestMemoryMmap,
+) -> devices::virtio::RuntimeGuestMemory {
+    let (domain, construction, mut control) = arch::guest_memory::MemoryDomain::construct(
+        memory,
+        4096,
+        arch::guest_memory::BackingKind::Boot,
+    )
+    .unwrap();
+    control.finish_untracked(construction).unwrap();
+    devices::virtio::RuntimeGuestMemory::new(domain)
+}
+
 #[cfg(all(test, not(feature = "tee"), target_arch = "x86_64"))]
 mod tests {
-    use crate::vmm::control::{BarrierGeneration, BarrierKey, ControlFailure, OperationId};
+    use crate::vmm::control::{
+        BarrierGeneration, BarrierKey, ControlFailure, ControlOwner, ControlState, OperationId,
+        PauseOwner,
+    };
     use crate::vmm::execution::{ExecutionLane, StateBinding};
     use crate::vmm::memory::image::{
         AdmittedRamImage, RamCaptureMode, RamIdentityAnchor, RamIdentityPolicy,
@@ -1053,6 +1644,68 @@ mod tests {
                 10
             ),
             Some(FullCaptureReason::DirtyCrossover)
+        );
+    }
+
+    #[test]
+    fn unresolved_attempt_blocks_reopen_and_retains_exact_pause_and_dirties() {
+        let mut coordinator = coordinator();
+        drop(
+            coordinator
+                .control
+                .domain()
+                .write(GuestAddress(0), 1)
+                .unwrap(),
+        );
+        let key = key(1);
+        stop(&mut coordinator, key);
+        let mut owner = ControlOwner::new(BarrierGeneration(1)).unwrap();
+        let pause = owner.token(key, PauseOwner::Capture);
+        owner.state = ControlState::Paused(pause.clone());
+        coordinator.bind_pause(key, &pause).unwrap();
+        let id = begin(&mut coordinator, key, RamCaptureRequest::Full);
+        assert_eq!(coordinator.reopen(key), Err(ControlFailure::Busy));
+        assert_eq!(
+            owner.validate_memory_resume(&pause, coordinator.has_attempt()),
+            Err(ControlFailure::Busy)
+        );
+        assert_eq!(coordinator.pause.as_ref(), Some(&pause));
+        assert!(owner.validate_token(&pause));
+        assert_eq!(coordinator.pending.as_ref().unwrap().count(), 1);
+        assert!(matches!(
+            coordinator.begin_attempt(
+                key,
+                RamCaptureRequest::Full,
+                RamIdentityPolicy::Full,
+                binding(key),
+                layout(&coordinator)
+            ),
+            Err(CaptureError::Busy)
+        ));
+        let foreign = crate::vmm::memory::AttemptId::for_test();
+        assert!(matches!(
+            coordinator.abandon_attempt(key, &foreign),
+            Err(CaptureError::InvalidAttempt)
+        ));
+        coordinator.abandon_attempt(key, &id).unwrap();
+        assert_eq!(coordinator.pending.as_ref().unwrap().count(), 1);
+        assert!(coordinator.abandon_attempt(key, &id).is_err());
+        assert!(
+            owner
+                .validate_memory_resume(&pause, coordinator.has_attempt())
+                .is_ok()
+        );
+        owner.state = ControlState::RestorePrepared { key };
+        assert_eq!(owner.restore_release_key(true), Err(ControlFailure::Busy));
+        assert_eq!(owner.state, ControlState::RestorePrepared { key });
+        assert_eq!(owner.restore_release_key(false), Ok(key));
+        coordinator.reopen(key).unwrap();
+        assert!(
+            coordinator
+                .control
+                .domain()
+                .write(GuestAddress(0), 1)
+                .is_ok()
         );
     }
 

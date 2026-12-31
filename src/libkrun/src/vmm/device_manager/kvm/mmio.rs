@@ -281,6 +281,18 @@ impl MMIODeviceManager {
         Ok(())
     }
 
+    #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+    pub fn observe_probe_io(
+        &self,
+        observer: Arc<dyn devices::BusAccessObserver>,
+    ) -> std::result::Result<(), String> {
+        self.diagnostic_io_bus
+            .as_ref()
+            .ok_or("actual legacy IO bus not retained")?
+            .observe_accesses(observer)
+            .map_err(|error| error.to_string())
+    }
+
     #[cfg(any(test, not(feature = "tee")))]
     pub fn execution_irq_routes(
         &self,

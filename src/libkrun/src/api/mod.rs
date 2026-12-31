@@ -1,3 +1,9 @@
+#[cfg(unix)]
+pub mod live;
+#[cfg(unix)]
+pub mod managed;
+#[cfg(unix)]
+pub use crate::vmm::control;
 pub mod capabilities;
 pub(crate) mod device_builders;
 pub(crate) mod error;

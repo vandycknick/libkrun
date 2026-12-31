@@ -18,6 +18,8 @@ pub(crate) mod device_manager;
 #[cfg(unix)]
 pub mod execution;
 #[cfg(unix)]
+pub(crate) mod managed;
+#[cfg(unix)]
 pub mod memory;
 /// Resource store for configured microVM resources.
 pub mod resources;
@@ -102,6 +104,12 @@ pub const FC_EXIT_CODE_UNEXPECTED_ERROR: u8 = 2;
 #[derive(Debug)]
 #[allow(unused)]
 pub enum Error {
+    #[cfg(unix)]
+    Control(control::ControlFailure),
+    #[cfg(unix)]
+    Memory(arch::guest_memory::MemoryError),
+    #[cfg(unix)]
+    DirtyMemory(arch::guest_memory::DirtyFailure),
     /// This error is thrown by the minimal boot loader implementation.
     ConfigureSystem(arch::Error),
     /// Legacy devices work with Event file descriptors and the creation can fail because
@@ -154,6 +162,12 @@ impl Display for Error {
             VcpuEvent(e) => write!(f, "Cannot send event to vCPU. {e:?}"),
             #[cfg(target_os = "linux")]
             VcpuReply(e) => write!(f, "Cannot receive vCPU reply: {e}"),
+            #[cfg(unix)]
+            Control(e) => write!(f, "Native control failed: {e}"),
+            #[cfg(unix)]
+            Memory(e) => write!(f, "Guest memory ownership failed: {e}"),
+            #[cfg(unix)]
+            DirtyMemory(e) => write!(f, "Guest memory tracking failed: {e}"),
             VcpuHandle(e) => write!(f, "Cannot create a vCPU handle. {e}"),
             VcpuResume => write!(f, "vCPUs resume failed."),
             Vm(e) => write!(f, "Vm error: {e}"),
@@ -643,6 +657,25 @@ impl Subscriber for Vmm {
             return;
         }
 
+        self.process_terminal_event(event);
+    }
+
+    fn interest_list(&self) -> Vec<EpollEvent> {
+        #[allow(unused_mut)]
+        let mut list = self.terminal_events();
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        list.push(EpollEvent::new(
+            EventSet::IN,
+            self.vm_ctl_rx.as_raw_fd() as u64,
+        ));
+        list
+    }
+}
+
+impl Vmm {
+    fn process_terminal_event(&mut self, event: &EpollEvent) {
+        let source = event.fd();
+        let event_set = event.event_set();
         #[cfg(target_arch = "x86_64")]
         if source == self.reset_evt.as_raw_fd() && event_set == EventSet::IN {
             let _ = self.reset_evt.read();
@@ -673,8 +706,7 @@ impl Subscriber for Vmm {
         }
     }
 
-    fn interest_list(&self) -> Vec<EpollEvent> {
-        // `vm_ctl_rx` isn't pushed on Windows, so `mut` is unused there.
+    fn terminal_events(&self) -> Vec<EpollEvent> {
         #[allow(unused_mut)]
         let mut list = vec![EpollEvent::new(
             EventSet::IN,
@@ -684,11 +716,6 @@ impl Subscriber for Vmm {
         list.push(EpollEvent::new(
             EventSet::IN,
             self.reset_evt.as_raw_fd() as u64,
-        ));
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        list.push(EpollEvent::new(
-            EventSet::IN,
-            self.vm_ctl_rx.as_raw_fd() as u64,
         ));
         list
     }
