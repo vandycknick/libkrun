@@ -306,7 +306,10 @@ mod tests {
     };
 
     fn domain(backing: BackingKind, tracked: bool) -> Arc<MemoryDomain> {
+        #[cfg(unix)]
         let granule = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u32;
+        #[cfg(windows)]
+        let granule = 4096;
         let raw =
             GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 16 * granule as usize)]).unwrap();
         let (domain, authority, mut control) =

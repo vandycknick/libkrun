@@ -1828,6 +1828,9 @@ impl VirtioStateProvider for Block {
 mod tests {
     use crate::virtio::block::device::*;
 
+    #[cfg(windows)]
+    use tempfile::NamedTempFile as TempFile;
+    #[cfg(unix)]
     use utils::tempfile::TempFile;
 
     #[cfg(unix)]
@@ -2191,15 +2194,15 @@ mod tests {
     }
 
     fn raw_block(backing: &TempFile, id: &str, read_only: bool) -> Block {
+        #[cfg(unix)]
+        let path = backing.as_path();
+        #[cfg(windows)]
+        let path = backing.path();
         Block::new(
             id.into(),
             None,
             CacheType::Unsafe,
-            backing
-                .as_path()
-                .to_str()
-                .expect("tempfile UTF-8 path")
-                .into(),
+            path.to_str().expect("tempfile UTF-8 path").into(),
             DiskFormat::Raw,
             read_only,
             false,
