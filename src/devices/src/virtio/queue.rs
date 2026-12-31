@@ -930,6 +930,25 @@ impl Queue {
             .map(|idx| idx != self.next_avail)
     }
 
+    #[cfg(unix)]
+    pub(crate) fn arm_available_notification(
+        &mut self,
+        mem: &RuntimeGuestMemory,
+        index: u16,
+    ) -> Result<(), Error> {
+        if !self.bus_master_enabled() {
+            return Err(Error::BusMasterDisabled);
+        }
+        if !self.ready {
+            return Ok(());
+        }
+        if self.event_idx_enabled {
+            self.set_avail_event(mem, index, Ordering::Release)
+        } else {
+            self.set_used_flags(mem, 0, Ordering::Release)
+        }
+    }
+
     pub fn disable_notification(&mut self, mem: &RuntimeGuestMemory) -> Result<(), Error> {
         if !self.bus_master_enabled() || !self.ready {
             return Ok(());

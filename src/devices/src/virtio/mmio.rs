@@ -99,6 +99,11 @@ impl MmioTransportState {
                     crate::virtio::net::device::NET_STATE_MAGIC,
                     crate::virtio::net::device::NET_STATE_SCHEMA,
                 ),
+                #[cfg(unix)]
+                TYPE_VSOCK => (
+                    crate::virtio::native_vsock::state::VSOCK_STATE_MAGIC,
+                    crate::virtio::native_vsock::state::VSOCK_STATE_SCHEMA,
+                ),
                 TYPE_CONSOLE => (
                     crate::virtio::console::state::CONSOLE_STATE_MAGIC,
                     crate::virtio::console::state::CONSOLE_STATE_SCHEMA,

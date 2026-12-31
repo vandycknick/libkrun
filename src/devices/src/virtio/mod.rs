@@ -31,6 +31,9 @@ pub mod lifecycle;
 pub mod linux_errno;
 mod memory;
 mod mmio;
+/// Unix control-channel transport. The upstream device handles TSI.
+#[cfg(unix)]
+pub mod native_vsock;
 #[cfg(feature = "net")]
 pub mod net;
 mod pci;

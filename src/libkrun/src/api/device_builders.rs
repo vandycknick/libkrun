@@ -5,7 +5,7 @@ use std::io::IsTerminal;
 use std::marker::PhantomData;
 #[cfg(feature = "blk")]
 use std::num::NonZeroUsize;
-#[cfg(all(any(feature = "net", feature = "gpu"), not(target_os = "windows")))]
+#[cfg(unix)]
 use std::os::fd::OwnedFd;
 #[cfg(target_os = "linux")]
 use std::os::fd::RawFd;
@@ -45,6 +45,8 @@ pub use devices::virtio::fs::{CachePolicy, PermissionSemantics};
 use devices::virtio::gpu::GpuBackendConfig;
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 use devices::virtio::gpu::GpuError;
+#[cfg(unix)]
+use devices::virtio::native_vsock;
 use devices::virtio::{PortDescription, VirtioDevice, VirtioShmRegion, VmmExitObserver, port_io};
 #[cfg(any(feature = "gpu", feature = "vhost-user"))]
 use krun_display::DisplayBackend;
@@ -1800,6 +1802,10 @@ pub struct VsockDevice {
     unix_ipc_port_map: HashMap<u32, (PathBuf, bool)>,
     proxy_limit: Option<usize>,
     send_queue_budget: Option<usize>,
+    #[cfg(unix)]
+    unix_mux_fd: Option<OwnedFd>,
+    #[cfg(unix)]
+    protected_sockets: Vec<native_vsock::UnixSocketIdentity>,
 }
 
 #[cfg_attr(feature = "ffi", ffier::export(send))]
@@ -1826,6 +1832,10 @@ impl VsockDevice {
             unix_ipc_port_map: HashMap::new(),
             proxy_limit: None,
             send_queue_budget: None,
+            #[cfg(unix)]
+            unix_mux_fd: None,
+            #[cfg(unix)]
+            protected_sockets: Vec::new(),
         })
     }
 
@@ -1868,6 +1878,54 @@ impl VsockDevice {
     }
 }
 
+#[cfg(unix)]
+impl VsockDevice {
+    /// Transfer the connected Unix control stream to the native descriptor mux.
+    /// This transport is exclusive with TSI and its proxy limits.
+    pub fn set_unix_mux_fd(&mut self, fd: OwnedFd) {
+        self.unix_mux_fd = Some(fd);
+    }
+
+    /// Reject connection descriptors that alias this socket.
+    pub fn add_unix_mux_protected_fd(
+        &mut self,
+        fd: BorrowedFd<'_>,
+    ) -> Result<(), ConfigurationError> {
+        let identity = native_vsock::unix_socket_identity(fd)
+            .map_err(os_error("identify protected vsock endpoint"))?;
+        self.protected_sockets.push(identity);
+        Ok(())
+    }
+
+    fn into_native(self) -> Result<native_vsock::Vsock, ConfigurationError> {
+        let fd = self.unix_mux_fd.ok_or_else(|| {
+            ConfigurationError::invalid_arg("protected_sockets", "missing vsock mux")
+        })?;
+        if !self.tsi_flags.is_empty()
+            || !self.host_port_map.is_empty()
+            || self.proxy_limit.is_some()
+            || self.send_queue_budget.is_some()
+        {
+            return Err(ConfigurationError::conflicting(
+                "unix_mux_fd",
+                "TSI",
+                "the native mux cannot use TSI flags, forwarding or budgets",
+            ));
+        }
+        let ports = (!self.unix_ipc_port_map.is_empty()).then_some(self.unix_ipc_port_map);
+        let mut device = native_vsock::Vsock::new(self.cid, ports).map_err(|e| {
+            ConfigurationError::Internal(format!("cannot create native vsock: {e:?}").into())
+        })?;
+        for identity in self.protected_sockets {
+            device.add_unix_mux_protected_identity(identity);
+        }
+        device
+            .set_unix_mux_fd(fd)
+            .map_err(os_error("adopt vsock mux"))?;
+        Ok(device)
+    }
+}
+
 impl sealed::Device for VsockDevice {}
 
 #[cfg_attr(feature = "ffi", ffier::export)]
@@ -1877,6 +1935,12 @@ impl<'vmm> AttachDevice<'vmm> for VsockDevice {
         self: Box<Self>,
         ctx: &mut AttachContext<'_, 'vmm>,
     ) -> Result<(), ConfigurationError> {
+        #[cfg(unix)]
+        if self.unix_mux_fd.is_some() || !self.protected_sockets.is_empty() {
+            let inner = Arc::new(Mutex::new(self.into_native()?));
+            ctx.subscribe_events(inner.clone())?;
+            return ctx.register(inner);
+        }
         let host_port_map = (!self.host_port_map.is_empty()).then_some(self.host_port_map);
         let unix_ipc_port_map =
             (!self.unix_ipc_port_map.is_empty()).then_some(self.unix_ipc_port_map);
@@ -2911,6 +2975,57 @@ mod tests {
         };
         assert_eq!(children.len(), 1);
         assert_eq!(children[0].name.as_bytes(), b"\xfe");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_mux_owns_control_stream_and_rejects_mixed_transport_settings() {
+        use devices::virtio::lifecycle::VirtioStateProvider;
+        use std::io::Read;
+        use std::os::fd::AsFd;
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+
+        let (control, mut peer) = UnixStream::pair().unwrap();
+        let mut builder = VsockDevice::new(3, TsiFlags::empty()).unwrap();
+        builder.add_unix_mux_protected_fd(peer.as_fd()).unwrap();
+        builder.set_unix_mux_fd(control.into());
+        let native = builder.into_native().unwrap();
+        assert_eq!(native.cid(), 3);
+        native.preflight().unwrap();
+        drop(native);
+        peer.set_nonblocking(true).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+
+        let (dgram, _) = UnixDatagram::pair().unwrap();
+        let mut builder = VsockDevice::new(3, TsiFlags::empty()).unwrap();
+        builder.set_unix_mux_fd(dgram.into());
+        assert!(builder.into_native().is_err());
+        for mut builder in [
+            VsockDevice::new(3, TsiFlags::HIJACK_INET).unwrap(),
+            VsockDevice::new(3, TsiFlags::FAIL_ON_TCP_PUBLICATION_ERROR).unwrap(),
+            {
+                let mut b = VsockDevice::new(3, TsiFlags::empty()).unwrap();
+                b.set_proxy_limit(5);
+                b
+            },
+            {
+                let mut b = VsockDevice::new(3, TsiFlags::empty()).unwrap();
+                b.set_send_queue_budget(4096);
+                b
+            },
+            {
+                let mut b = VsockDevice::new(3, TsiFlags::empty()).unwrap();
+                b.add_port_forward(22, 2222);
+                b
+            },
+        ] {
+            let (control, _peer) = UnixStream::pair().unwrap();
+            builder.set_unix_mux_fd(control.into());
+            assert!(matches!(
+                builder.into_native(),
+                Err(ConfigurationError::Conflicting(_))
+            ));
+        }
     }
 
     #[test]
