@@ -19,10 +19,10 @@ use super::protocol::{
 #[cfg(target_os = "linux")]
 use crate::virtio::CrossDomainChannel;
 use crate::virtio::RuntimeGuestMemory;
+use arch::guest_memory::MemoryDomain;
 #[cfg(target_os = "macos")]
 use crossbeam_channel::{Sender, unbounded};
 use krun_display::{DisplayBackend, DisplayContext, Rect, ResourceFormat};
-use libc::c_void;
 use nix::sys::stat::fstat;
 #[cfg(target_os = "linux")]
 use rutabaga_gfx::{RUTABAGA_CAPSET_CROSS_DOMAIN, RUTABAGA_PATH_TYPE_GPU, RutabagaPath};
@@ -205,31 +205,33 @@ impl VirtioFsLookup for ExportTableLookup {
     }
 }
 
+type RutabagaBacking = (Vec<RutabagaIovec>, Arc<MemoryDomain>);
+
 fn sglist_to_rutabaga_iovecs(
     vecs: &[(GuestAddress, usize)],
     mem: &RuntimeGuestMemory,
-) -> Result<Vec<RutabagaIovec>> {
+) -> Result<RutabagaBacking> {
     use vm_memory::GuestMemoryBackend;
-    mem.domain()
-        .with_external_mapping(|mem| {
-            if vecs
-                .iter()
-                .any(|&(addr, len)| mem.get_slice(addr, len).is_err())
-            {
-                return Err(GpuError::GuestMemory);
-            }
-
-            let mut rutabaga_iovecs: Vec<RutabagaIovec> = Vec::new();
-            for &(addr, len) in vecs {
-                let slice = mem.get_slice(addr, len).unwrap();
-                rutabaga_iovecs.push(RutabagaIovec {
-                    base: slice.ptr_guard_mut().as_ptr() as *mut c_void,
-                    len,
-                });
-            }
-            Ok(rutabaga_iovecs)
+    let iovecs = mem
+        .domain()
+        .with_external_mapping(|memory| {
+            vecs.iter()
+                .map(|&(addr, len)| {
+                    let base = if len == 0 {
+                        std::ptr::NonNull::<u8>::dangling().as_ptr()
+                    } else {
+                        memory.get_slice(addr, len)?.ptr_guard_mut().as_ptr()
+                    };
+                    Ok(RutabagaIovec {
+                        base: base.cast(),
+                        len,
+                    })
+                })
+                .collect::<result::Result<Vec<_>, vm_memory::GuestMemoryError>>()
         })
         .map_err(|_| GpuError::GuestMemory)?
+        .map_err(|_| GpuError::GuestMemory)?;
+    Ok((iovecs, Arc::clone(mem.domain())))
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -317,6 +319,8 @@ pub struct VirtioGpuScanout {
 /// and keeps it there.
 pub struct VirtioGpu<B> {
     rutabaga: Rutabaga,
+    // Rutabaga may still use the raw iovecs during teardown or after a failed detach.
+    backing_domains: BTreeMap<u32, Arc<MemoryDomain>>,
     resources: BTreeMap<u32, VirtioGpuResource>,
     fence_state: Arc<Mutex<FenceState>>,
     #[cfg(target_os = "macos")]
@@ -481,6 +485,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
 
         Self {
             rutabaga,
+            backing_domains: Default::default(),
             resources: Default::default(),
             fence_state,
             scanouts: Default::default(),
@@ -550,7 +555,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
     pub fn unref_resource(&mut self, resource_id: u32) -> VirtioGpuResult {
         let resource = self
             .resources
-            .remove(&resource_id)
+            .get(&resource_id)
             .ok_or(ErrInvalidResourceId)?;
 
         if resource.scanouts.has_any_enabled() {
@@ -566,6 +571,8 @@ impl<B: DisplayContext> VirtioGpu<B> {
         }
 
         self.rutabaga.unref_resource(resource_id)?;
+        self.backing_domains.remove(&resource_id);
+        self.resources.remove(&resource_id);
         Ok(OkNoData)
     }
 
@@ -751,14 +758,17 @@ impl<B: DisplayContext> VirtioGpu<B> {
         mem: &RuntimeGuestMemory,
         vecs: Vec<(GuestAddress, usize)>,
     ) -> VirtioGpuResult {
-        let rutabaga_iovecs = sglist_to_rutabaga_iovecs(&vecs[..], mem).map_err(|_| ErrUnspec)?;
+        let (rutabaga_iovecs, owner) =
+            sglist_to_rutabaga_iovecs(&vecs, mem).map_err(|_| ErrUnspec)?;
         self.rutabaga.attach_backing(resource_id, rutabaga_iovecs)?;
+        self.backing_domains.insert(resource_id, owner);
         Ok(OkNoData)
     }
 
     /// Detaches any previously attached iovecs from the resource.
     pub fn detach_backing(&mut self, resource_id: u32) -> VirtioGpuResult {
         self.rutabaga.detach_backing(resource_id)?;
+        self.backing_domains.remove(&resource_id);
         Ok(OkNoData)
     }
 
@@ -887,14 +897,16 @@ impl<B: DisplayContext> VirtioGpu<B> {
         vecs: Vec<(GuestAddress, usize)>,
         mem: &RuntimeGuestMemory,
     ) -> VirtioGpuResult {
-        let mut rutabaga_iovecs = None;
-
-        if resource_create_blob.blob_flags & VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE != 0 {
-            panic!("GUEST_HANDLE unimplemented");
-        } else if resource_create_blob.blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D {
-            rutabaga_iovecs =
-                Some(sglist_to_rutabaga_iovecs(&vecs[..], mem).map_err(|_| ErrUnspec)?);
-        }
+        let (rutabaga_iovecs, owner) =
+            if resource_create_blob.blob_flags & VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE != 0 {
+                panic!("GUEST_HANDLE unimplemented");
+            } else if resource_create_blob.blob_mem != VIRTIO_GPU_BLOB_MEM_HOST3D {
+                let (iovecs, owner) =
+                    sglist_to_rutabaga_iovecs(&vecs, mem).map_err(|_| ErrUnspec)?;
+                (Some(iovecs), Some(owner))
+            } else {
+                (None, None)
+            };
 
         self.rutabaga.resource_create_blob(
             ctx_id,
@@ -904,6 +916,9 @@ impl<B: DisplayContext> VirtioGpu<B> {
             None,
         )?;
 
+        if let Some(owner) = owner {
+            self.backing_domains.insert(resource_id, owner);
+        }
         let resource = VirtioGpuResource::new(resource_id, 0, 0, None, resource_create_blob.size);
 
         // Rely on rutabaga to check for duplicate resource ids.
@@ -1107,17 +1122,51 @@ fn checked_blob_map_addr(base: u64, offset: u64, size: u64, shm_size: u64) -> Op
 
 #[cfg(test)]
 mod test {
+    use crate::virtio::RuntimeGuestMemory;
     use crate::virtio::gpu::protocol::VIRTIO_GPU_MAX_SCANOUTS;
+    use crate::virtio::gpu::virtio_gpu::sglist_to_rutabaga_iovecs;
+    use arch::guest_memory::{BackingKind, MemoryDomain};
+    use vm_memory::{GuestAddress, GuestMemoryMmap};
+
+    #[test]
+    fn sglist_exports_exclude_capture_and_retain_backing() {
+        let raw = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let (domain, authority, mut control) =
+            MemoryDomain::construct(raw, 4096, BackingKind::Boot).unwrap();
+        let epoch = authority.issue_epoch(1).unwrap();
+        let memory = RuntimeGuestMemory::new(domain);
+        memory.write_slice(&[17], GuestAddress(0x1000)).unwrap();
+        let (iovecs, owner) =
+            sglist_to_rutabaga_iovecs(&[(GuestAddress(0x1000), 1)], &memory).unwrap();
+        assert!(control.finish_tracked(authority, epoch).is_err());
+        drop(memory);
+        drop(control);
+        // SAFETY: owner pins the exported byte until after this read.
+        assert_eq!(unsafe { *iovecs[0].base.cast::<u8>() }, 17);
+        drop(owner);
+    }
+
+    #[test]
+    fn tracked_memory_cannot_be_exported_to_renderer() {
+        let raw = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let (domain, authority, mut control) =
+            MemoryDomain::construct(raw, 4096, BackingKind::Boot).unwrap();
+        let epoch = authority.issue_epoch(1).unwrap();
+        control.finish_tracked(authority, epoch).unwrap();
+        let memory = RuntimeGuestMemory::new(domain);
+        assert!(sglist_to_rutabaga_iovecs(&[(GuestAddress(0x1000), 1)], &memory).is_err());
+        assert!(sglist_to_rutabaga_iovecs(&[(GuestAddress(0x5000), 1)], &memory).is_err());
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn blob_can_remap_after_unmap_failure() {
-        use super::VirtioGpu;
         use crate::display::NoopDisplay;
         use crate::virtio::VirtioShmRegion;
         use crate::virtio::gpu::protocol::GpuResponse::{
             ErrInvalidParameter, ErrUnspec, OkMapInfo, OkNoData,
         };
+        use crate::virtio::gpu::virtio_gpu::VirtioGpu;
         use crossbeam_channel::unbounded;
         use rutabaga_gfx::{
             RUTABAGA_BLOB_FLAG_USE_MAPPABLE, RUTABAGA_BLOB_FLAG_USE_SHAREABLE,
@@ -1126,8 +1175,7 @@ mod test {
         };
         use std::thread;
         use utils::worker_message::WorkerMessage;
-        use vm_memory::GuestAddress;
-        use vm_memory::{GuestMemoryBackend, GuestMemoryMmap};
+        use vm_memory::GuestMemoryBackend;
 
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         let offset = page_size as u64;
@@ -1138,8 +1186,10 @@ mod test {
             guest_addr: 0,
             size: 2 * page_size,
         };
+        let memory = RuntimeGuestMemory::untracked(memory).unwrap();
         let (map_sender, map_receiver) = unbounded();
         let mut gpu = VirtioGpu {
+            backing_domains: Default::default(),
             rutabaga: RutabagaBuilder::new(
                 1 << RUTABAGA_CAPSET_CROSS_DOMAIN,
                 RutabagaFenceHandler::new(|_| {}),
