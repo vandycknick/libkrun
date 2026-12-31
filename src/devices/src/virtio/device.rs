@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::{ActivateResult, Queue, device_status};
 use crate::BusWriteAction;
 use crate::virtio::AsAny;
+use crate::virtio::MmioInterrupt;
 use crate::virtio::RuntimeGuestMemory;
 use crate::virtio::lifecycle::VirtioStateProvider;
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
@@ -69,6 +70,9 @@ pub(crate) enum InterruptType {
 }
 
 pub(crate) trait InterruptHandler: Send + Sync {
+    fn mmio(&self) -> Option<&MmioInterrupt> {
+        None
+    }
     fn try_signal(&self, interrupt: InterruptType) -> Result<(), crate::Error>;
 }
 
@@ -78,6 +82,10 @@ pub struct InterruptTransport(Arc<dyn InterruptHandler>);
 impl InterruptTransport {
     pub(crate) fn from_handler(handler: Arc<dyn InterruptHandler>) -> Self {
         Self(handler)
+    }
+
+    pub(crate) fn mmio(&self) -> Option<&MmioInterrupt> {
+        self.0.mmio()
     }
 
     pub fn try_signal_used_queue(&self) -> Result<(), crate::Error> {
