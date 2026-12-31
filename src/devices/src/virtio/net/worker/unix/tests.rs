@@ -7,8 +7,8 @@ use crate::virtio::RuntimeGuestMemory;
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use vm_memory::GuestAddress;
 
-use super::*;
 use crate::virtio::device::{InterruptHandler, InterruptType};
+use crate::virtio::net::worker::unix::*;
 use crate::virtio::queue::tests::VirtQueue;
 use crate::virtio::{DeviceQueue, Queue};
 
@@ -109,20 +109,18 @@ impl<'a> TestWorker<'a> {
         tx.avail.idx.set(2);
         let backend = Arc::new(Mutex::new(BackendState::default()));
         let interrupts = Arc::new(Interrupts::default());
-        let worker = NetWorker {
-            rx_q: DeviceQueue::new(Queue::new(8), Arc::new(EventFd::new(EFD_NONBLOCK).unwrap())),
-            tx_q: DeviceQueue::new(queue, Arc::new(EventFd::new(EFD_NONBLOCK).unwrap())),
-            interrupt: InterruptTransport::from_handler(interrupts.clone()),
-            mem: mem.clone(),
-            backend: Box::new(ScriptedBackend(backend.clone())),
-            rx_frame_buf: [0; MAX_BUFFER_SIZE],
-            rx_frame_buf_len: 0,
-            rx_has_deferred_frame: false,
-            tx_iovec: Vec::new(),
-            tx_frame_buf: [0; MAX_BUFFER_SIZE],
-            tx_frame_len: 0,
-            tx_has_deferred_frame: false,
-        };
+        let worker = ParkedNetWorker::with_backend(
+            mem.clone(),
+            InterruptTransport::from_handler(interrupts.clone()),
+            EndpointMode::Open,
+            Box::new(ScriptedBackend(backend.clone())),
+            false,
+        )
+        .unwrap()
+        .attach(
+            DeviceQueue::new(Queue::new(8), Arc::new(EventFd::new(EFD_NONBLOCK).unwrap())),
+            DeviceQueue::new(queue, Arc::new(EventFd::new(EFD_NONBLOCK).unwrap())),
+        );
         Self {
             worker,
             tx,
@@ -133,14 +131,14 @@ impl<'a> TestWorker<'a> {
     }
 
     fn defer_first_frame(&mut self) {
-        self.worker.tx_q.queue.pop(&self.worker.mem).unwrap();
+        self.worker.tx_q.queue.pop(&self.worker.state.mem).unwrap();
         self.worker
             .tx_q
             .queue
-            .add_used(&self.worker.mem, 0, 0)
+            .add_used(&self.worker.state.mem, 0, 0)
             .unwrap();
-        self.worker.tx_frame_len = self.frames[0].len();
-        self.worker.tx_frame_buf[..self.frames[0].len()].copy_from_slice(&self.frames[0]);
+        self.worker.state.tx_len = self.frames[0].len();
+        self.worker.state.tx_frame[..self.frames[0].len()].copy_from_slice(&self.frames[0]);
         self.backend.lock().unwrap().pending = Some(self.frames[0].clone());
     }
 }
@@ -156,8 +154,8 @@ fn partial_write_yields_and_resumes_in_order() {
             .writes
             .extend([Err(WriteError::PartialWrite), Ok(())]);
 
-        t.worker.process_tx_loop();
-        assert!(t.worker.tx_has_deferred_frame);
+        t.worker.process_tx().unwrap();
+        assert!(t.worker.state.tx_deferred);
         assert_eq!(t.tx.used.idx.get(), 1);
         assert_eq!(t.interrupts.0.load(Ordering::SeqCst), 1);
         assert_eq!(t.worker.tx_q.queue.next_avail.0, 1);
@@ -171,14 +169,14 @@ fn partial_write_yields_and_resumes_in_order() {
             Err(WriteError::PartialWrite),
         ] {
             t.backend.lock().unwrap().finishes.push_back(result);
-            t.worker.process_backend_socket_writeable();
+            t.worker.process_tx().unwrap();
             assert_eq!(t.tx.used.idx.get(), 1);
             assert_eq!(t.worker.tx_q.queue.next_avail.0, 1);
             assert!(t.backend.lock().unwrap().completed.is_empty());
         }
         t.backend.lock().unwrap().finishes.push_back(Ok(()));
-        t.worker.process_backend_socket_writeable();
-        assert!(!t.worker.tx_has_deferred_frame);
+        t.worker.process_tx().unwrap();
+        assert!(!t.worker.state.tx_deferred);
         assert_eq!(t.tx.used.idx.get(), 2);
         assert_eq!(t.backend.lock().unwrap().completed, t.frames);
     }
@@ -195,8 +193,9 @@ fn guest_kick_yields_while_a_partial_write_remains_blocked() {
         t.defer_first_frame();
         t.backend.lock().unwrap().finishes.push_back(result);
         t.worker.tx_q.event.write(1).unwrap();
-        t.worker.process_tx_queue_event();
-        assert!(t.worker.tx_has_deferred_frame);
+        t.worker.tx_q.event.read().unwrap();
+        t.worker.process_tx().unwrap();
+        assert!(t.worker.state.tx_deferred);
         assert_eq!(t.tx.used.idx.get(), 1);
         assert_eq!(t.worker.tx_q.queue.next_avail.0, 1);
     }
@@ -211,8 +210,8 @@ fn nothing_written_keeps_the_descriptor_available() {
         .unwrap()
         .writes
         .push_back(Err(WriteError::NothingWritten));
-    t.worker.process_tx_loop();
-    assert!(t.worker.tx_has_deferred_frame);
+    t.worker.process_tx().unwrap();
+    assert!(t.worker.state.tx_deferred);
     assert_eq!(t.tx.used.idx.get(), 0);
     assert_eq!(t.worker.tx_q.queue.next_avail.0, 0);
     assert_eq!(t.interrupts.0.load(Ordering::SeqCst), 0);
@@ -229,13 +228,17 @@ fn write_error_without_pending_frame_keeps_processing_queued_entries() {
             .writes
             .extend([Err(WriteError::Internal(nix::Error::EIO)), Ok(())]);
 
-        t.worker.process_tx_loop();
+        t.worker.process_tx().unwrap();
 
-        assert!(!t.worker.tx_has_deferred_frame);
+        assert!(!t.worker.state.tx_deferred);
         assert_eq!(t.worker.tx_q.queue.next_avail.0, 2);
-        assert_eq!(t.tx.used.idx.get(), 1);
-        assert_eq!(t.tx.used.ring[0].get().id, 1);
-        assert_eq!(t.interrupts.0.load(Ordering::SeqCst), 1);
+        assert_eq!(t.tx.used.idx.get(), 2);
+        assert_eq!(t.tx.used.ring[0].get().id, 0);
+        assert_eq!(t.tx.used.ring[1].get().id, 1);
+        assert_eq!(
+            t.interrupts.0.load(Ordering::SeqCst),
+            if event_idx { 1 } else { 2 }
+        );
         assert_eq!(
             t.backend.lock().unwrap().completed,
             vec![t.frames[1].clone()]
@@ -253,8 +256,8 @@ fn partial_write_errors_do_not_spin_or_arm_a_retry() {
         let mut t = TestWorker::new(&mem, true);
         t.defer_first_frame();
         t.backend.lock().unwrap().finishes.push_back(Err(error));
-        t.worker.process_tx_loop();
-        assert!(!t.worker.tx_has_deferred_frame);
+        assert_eq!(t.worker.process_tx(), Err(ProviderFault::Worker));
+        assert!(!t.worker.state.tx_deferred);
         assert_eq!(t.tx.used.idx.get(), 1);
         assert_eq!(t.worker.tx_q.queue.next_avail.0, 1);
     }
@@ -279,21 +282,17 @@ fn unixstream_partial_write_preserves_frame_boundaries() {
     );
     let (socket, mut peer) = UnixStream::pair().unwrap();
     let control = socket.try_clone().unwrap();
-    t.worker.backend = Box::new(Unixstream::new(socket.into()));
+    t.worker.state.backend = Box::new(Unixstream::new(socket.into()));
     // Override Unixstream's enlarged send buffer so one frame cannot fit.
     setsockopt(&control, sockopt::SndBuf, &4096).unwrap();
     peer.set_nonblocking(true).unwrap();
 
-    assert!(matches!(
-        t.worker.process_tx(),
-        Err(TxError::Backend(WriteError::PartialWrite))
-    ));
+    t.worker.process_tx().unwrap();
+    assert!(t.worker.state.tx_deferred);
     assert_eq!(t.tx.used.idx.get(), 1);
-    assert!(t.worker.backend.has_unfinished_write());
-    assert!(matches!(
-        t.worker.process_tx(),
-        Err(TxError::Backend(WriteError::NothingWritten))
-    ));
+    assert!(t.worker.state.backend.has_unfinished_write());
+    t.worker.process_tx().unwrap();
+    assert!(t.worker.state.tx_deferred);
     assert_eq!(t.worker.tx_q.queue.next_avail.0, 1);
 
     let mut expected = Vec::new();
@@ -317,13 +316,9 @@ fn unixstream_partial_write_preserves_frame_boundaries() {
         if received.len() == expected.len() {
             break;
         }
-        match t.worker.process_tx() {
-            Ok(())
-            | Err(TxError::Backend(WriteError::PartialWrite | WriteError::NothingWritten)) => {}
-            Err(error) => panic!("processing TX: {error:?}"),
-        }
+        t.worker.process_tx().unwrap();
     }
     assert_eq!(received, expected);
     assert_eq!(t.tx.used.idx.get(), 2);
-    assert!(!t.worker.backend.has_unfinished_write());
+    assert!(!t.worker.state.backend.has_unfinished_write());
 }

@@ -94,6 +94,11 @@ impl MmioTransportState {
                     crate::virtio::block::device::BLOCK_STATE_MAGIC,
                     crate::virtio::block::device::BLOCK_STATE_SCHEMA,
                 ),
+                #[cfg(all(feature = "net", unix))]
+                TYPE_NET => (
+                    crate::virtio::net::device::NET_STATE_MAGIC,
+                    crate::virtio::net::device::NET_STATE_SCHEMA,
+                ),
                 TYPE_CONSOLE => (
                     crate::virtio::console::state::CONSOLE_STATE_MAGIC,
                     crate::virtio::console::state::CONSOLE_STATE_SCHEMA,

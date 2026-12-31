@@ -1,7 +1,7 @@
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub use unix::NetWorker;
+pub(crate) use unix::{EndpointMode, NetWorker, ParkedNetWorker, WorkerAdmission};
 
 #[cfg(windows)]
 mod windows;
