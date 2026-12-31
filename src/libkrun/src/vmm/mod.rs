@@ -316,7 +316,8 @@ impl Vmm {
         for h in &self.vcpus_handles {
             h.send_event(VcpuEvent::Pause)
                 .map_err(|e| format!("vcpu pause event: {e:?}"))?;
-            hvf::vcpu_request_exit(h.hvf_id()).map_err(|e| format!("vcpu_request_exit: {e:?}"))?;
+            hvf::vcpu_request_exit(h.hvf_id().map_err(|e| e.to_string())?)
+                .map_err(|e| format!("vcpu_request_exit: {e:?}"))?;
         }
         for h in &self.vcpus_handles {
             match h.response_receiver().recv() {
