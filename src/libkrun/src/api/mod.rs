@@ -7,7 +7,7 @@ pub use crate::vmm::control;
 pub mod capabilities;
 pub(crate) mod device_builders;
 pub(crate) mod error;
-#[cfg(feature = "ffi")]
+#[cfg(any(feature = "ffi", feature = "logging"))]
 pub(crate) mod logging;
 pub(crate) mod payload;
 pub(crate) mod vmm_builder;
@@ -71,12 +71,12 @@ pub use devices::virtio::native_balloon::{
     ReclaimBacking as HostReclaimBacking, ReclaimQualification as HostReclaimQualification,
     ReclaimReason as HostReclaimReason, ReclaimStatus as HostReclaimStatus,
 };
-#[cfg(feature = "ffi")]
+#[cfg(any(feature = "ffi", feature = "logging"))]
 pub use error::LogError;
 pub use error::{
     ConfigurationError, LibkrunfwAbiMismatchDetails, PayloadError, StartError, VmControlError,
 };
-#[cfg(feature = "ffi")]
+#[cfg(any(feature = "ffi", feature = "logging"))]
 pub use logging::{LogLevel, LogOptions, LogStyle, init_log};
 pub use payload::{KernelFormat, Payload};
 pub use vmm_builder::{Vmm, VmmBuilder, VmmHandle, check_nested_virt};
