@@ -2238,12 +2238,12 @@ impl Vcpu {
                 }
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::IoIn(addr, data) => {
-                    self.io_bus.read(0, u64::from(addr), data);
+                    self.io_bus.read(u64::from(self.id), u64::from(addr), data);
                     Ok(VcpuEmulation::Handled)
                 }
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::IoOut(addr, data) => {
-                    self.io_bus.write(0, u64::from(addr), data);
+                    self.io_bus.write(u64::from(self.id), u64::from(addr), data);
                     Ok(VcpuEmulation::Handled)
                 }
                 #[cfg(feature = "tee")]
@@ -2272,13 +2272,13 @@ impl Vcpu {
                 }
                 VcpuExit::MmioRead(addr, data) => {
                     if let Some(ref mmio_bus) = self.mmio_bus {
-                        mmio_bus.read(0, addr, data);
+                        mmio_bus.read(u64::from(self.id), addr, data);
                     }
                     Ok(VcpuEmulation::Handled)
                 }
                 VcpuExit::MmioWrite(addr, data) => {
                     if let Some(ref mmio_bus) = self.mmio_bus {
-                        mmio_bus.write(0, addr, data);
+                        mmio_bus.write(u64::from(self.id), addr, data);
                     }
                     Ok(VcpuEmulation::Handled)
                 }
@@ -2288,7 +2288,11 @@ impl Vcpu {
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::IoapicEoi(vector) => {
                     if let Some(ref mmio_bus) = self.mmio_bus {
-                        mmio_bus.write(0, IOAPIC_EOI_ADDRESS, &u32::from(vector).to_ne_bytes());
+                        mmio_bus.write(
+                            u64::from(self.id),
+                            IOAPIC_EOI_ADDRESS,
+                            &u32::from(vector).to_ne_bytes(),
+                        );
                     }
                     Ok(VcpuEmulation::Handled)
                 }
