@@ -89,21 +89,9 @@ pub(crate) const MMIO_LEN: u64 = 0x1000;
 
 /// HVF publishes synchronously through the retained controller lock, rather than
 /// through a KVM irqfd registration. Pending device/controller bits stay separate.
-pub struct IrqRoute {
-    pub gsi: u32,
-    pub address: u64,
+struct IrqRoute {
     source: devices::virtio::MmioInterrupt,
     fenced: bool,
-}
-
-impl IrqRoute {
-    pub fn source(&self) -> &devices::virtio::MmioInterrupt {
-        &self.source
-    }
-
-    pub fn is_fenced(&self) -> bool {
-        self.fenced
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -183,10 +171,6 @@ impl MMIODeviceManager {
             route_failure: None,
             route_rearming: false,
         }
-    }
-
-    pub fn irq_routes(&self) -> &[IrqRoute] {
-        &self.routes
     }
 
     pub fn preflight_quiesce(&self) -> std::result::Result<(), ManagerError> {
@@ -369,8 +353,6 @@ impl MMIODeviceManager {
             .insert(transport.clone(), self.mmio_base, MMIO_LEN)
             .map_err(Error::BusError)?;
         self.routes.push(IrqRoute {
-            gsi: irq,
-            address: self.mmio_base,
             source,
             fenced: false,
         });
@@ -852,11 +834,12 @@ mod tests {
         let (address, irq) = manager
             .register_mmio_device(transport, type_id, "fs0".into())
             .unwrap();
-        let route = &manager.irq_routes()[0];
-        assert_eq!(route.address, address);
-        assert_eq!(route.gsi, irq);
-        assert!(route.source().same_binding(&source));
-        assert!(!route.is_fenced());
+        let attachment = &manager.quiescence.attachment_identities()[0];
+        assert_eq!(attachment.address, address);
+        assert_eq!(attachment.irq, irq);
+        let route = &manager.routes[0];
+        assert!(route.source.same_binding(&source));
+        assert!(!route.fenced);
         let error = manager.preflight_quiesce().unwrap_err();
         assert_eq!(error.attachment.unwrap().configured_id, "fs0");
         assert!(matches!(
@@ -874,7 +857,7 @@ mod tests {
             manager.begin_irq_fence(request).unwrap_err().fault,
             RouteFault::ProducersNotQuiesced
         );
-        assert!(!manager.irq_routes()[0].is_fenced());
+        assert!(!manager.routes[0].fenced);
         assert!(manager.route_request.is_none());
     }
 

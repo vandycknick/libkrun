@@ -598,10 +598,7 @@ mod tests {
     use std::io::Write;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc;
     use std::sync::{Arc, Mutex};
-    use std::thread;
-    use std::time::Duration;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use crate::virtio::RuntimeGuestMemory;
@@ -791,6 +788,8 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn full_live_backlog_does_not_block_acceptor_startup() {
+        use std::{sync::mpsc, thread, time::Duration};
+
         let path = socket_path("full-backlog");
         let listener = UnixListener::bind(&path).unwrap();
         listen(&listener, Backlog::new(1).unwrap()).unwrap();

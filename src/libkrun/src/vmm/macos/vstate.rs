@@ -1641,7 +1641,6 @@ pub enum VcpuResponse {
 }
 
 /// Wrapper over Vcpu that hides the underlying interactions with the Vcpu thread.
-
 pub struct VcpuHandle {
     port: CommandPort,
     response_receiver: Receiver<VcpuResponse>,

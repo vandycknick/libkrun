@@ -1735,13 +1735,12 @@ impl crate::vmm::managed::ManagedVmm {
             }
             Phase::Maintenance => {
                 #[cfg(target_os = "macos")]
-                if let Some(remapper) = self.core.vm.host_memory_remapper() {
-                    if !remapper
+                if let Some(remapper) = self.core.vm.host_memory_remapper()
+                    && !remapper
                         .poll_quiesced()
                         .map_err(|error| ControlFailure::Participant(error.to_string()))?
-                    {
-                        return Ok(false);
-                    }
+                {
+                    return Ok(false);
                 }
                 events
                     .park_callbacks(active.original)
@@ -2000,10 +1999,10 @@ impl crate::vmm::managed::ManagedVmm {
                 }
                 self.notify_generation_before_release()?;
                 #[cfg(target_os = "macos")]
-                if active.maintenance_closed {
-                    if let Some(remapper) = self.core.vm.host_memory_remapper() {
-                        remapper.reopen_admission();
-                    }
+                if active.maintenance_closed
+                    && let Some(remapper) = self.core.vm.host_memory_remapper()
+                {
+                    remapper.reopen_admission();
                 }
                 events
                     .reopen_ingress(active.original, active.barrier)

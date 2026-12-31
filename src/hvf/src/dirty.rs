@@ -329,22 +329,19 @@ impl HvfRamProtection {
     /// Standalone untracked HVF users finalize their policy with reclaim setup.
     pub(crate) fn finalize_untracked(&self) -> Result<(), DirtyFailure> {
         let mut inner = self.lock(DirtyOperation::Bind)?;
-        if inner.domain.is_none() && inner.lifecycle == Lifecycle::Unarmed {
-            inner.lifecycle = Lifecycle::Disabled;
-            inner.mappings = Vec::new();
-            Ok(())
-        } else if inner
-            .domain
-            .as_ref()
-            .is_some_and(|domain| domain.tracking_mode() == Some(TrackingMode::Disabled))
-            && matches!(inner.lifecycle, Lifecycle::Unarmed | Lifecycle::Disabled)
-        {
-            inner.lifecycle = Lifecycle::Disabled;
-            inner.mappings = Vec::new();
-            Ok(())
-        } else {
-            Err(refused(DirtyOperation::Bind))
+        let allowed = match &inner.domain {
+            None => inner.lifecycle == Lifecycle::Unarmed,
+            Some(domain) => {
+                domain.tracking_mode() == Some(TrackingMode::Disabled)
+                    && matches!(inner.lifecycle, Lifecycle::Unarmed | Lifecycle::Disabled)
+            }
+        };
+        if !allowed {
+            return Err(refused(DirtyOperation::Bind));
         }
+        inner.lifecycle = Lifecycle::Disabled;
+        inner.mappings = Vec::new();
+        Ok(())
     }
 
     pub fn handle_ram_write_fault(

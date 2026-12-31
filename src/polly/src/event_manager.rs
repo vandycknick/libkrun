@@ -453,7 +453,7 @@ impl EventManager {
 
     fn dispatch_events(&mut self, event_count: usize) -> Result<()> {
         for ev_index in 0..event_count {
-            let event = self.ready_events[ev_index].clone();
+            let event = &self.ready_events[ev_index];
             let Some(fd) = self.registrations.get(&event.data()).copied() else {
                 continue;
             };

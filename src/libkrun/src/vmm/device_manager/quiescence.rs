@@ -752,6 +752,7 @@ impl DeviceQuiescence {
         });
     }
 
+    #[cfg(any(test, target_os = "linux"))]
     pub fn retain_legacy(&mut self, attachment: LegacyAttachment) {
         self.legacy.push(LegacyParticipant {
             identity: attachment,

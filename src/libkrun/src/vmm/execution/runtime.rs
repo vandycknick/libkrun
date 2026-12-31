@@ -105,7 +105,10 @@ impl ExecutionOwner {
         self.pending.is_some() || self.retained.is_some()
     }
 
-    #[cfg(any(test, not(feature = "tee")))]
+    #[cfg(any(
+        test,
+        all(target_os = "linux", target_arch = "x86_64", not(feature = "tee"))
+    ))]
     fn retire_unmodified_vm_refusal(&mut self, key: BarrierKey, vm_fence_started: bool) -> bool {
         if !vm_fence_started
             && self.retained.is_none()
