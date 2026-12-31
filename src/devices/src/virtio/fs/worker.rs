@@ -23,7 +23,12 @@ use super::read_only::PassthroughFsRo;
 use super::server::Server;
 use crate::virtio::{DeviceShm, InterruptTransport, VirtioShmRegion};
 
+#[cfg(target_os = "macos")]
+use crate::virtio::fs::immutable::ImmutableRosettaFs;
+
 pub(super) enum FsServer {
+    #[cfg(target_os = "macos")]
+    Rosetta(Server<AugmentFs<ImmutableRosettaFs>>),
     ReadWrite(Server<AugmentFs<PassthroughFs>>),
     ReadOnly(Server<AugmentFs<PassthroughFsRo>>),
     Null(Server<AugmentFs<NullFs>>),
@@ -39,6 +44,8 @@ impl FsServer {
         #[cfg(target_os = "macos")] map_sender: &Option<Sender<WorkerMessage>>,
     ) -> super::Result<usize> {
         match self {
+            #[cfg(target_os = "macos")]
+            FsServer::Rosetta(s) => s.handle_message(r, w, false, None, &None),
             FsServer::ReadWrite(s) => s.handle_message(
                 r,
                 w,

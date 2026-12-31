@@ -19,8 +19,8 @@ use std::time::Duration;
 use utils::worker_message::WorkerMessage;
 
 use super::filesystem::{
-    Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply, ListxattrReply,
-    OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
+    Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply, IoctlReply,
+    ListxattrReply, OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
 };
 use super::fuse;
 use super::inode_alloc::InodeAllocator;
@@ -325,7 +325,7 @@ impl FileSystem for PassthroughFsRo {
         arg: u64,
         in_size: u32,
         out_size: u32,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<IoctlReply> {
         self.inner
             .ioctl(ctx, inode, handle, flags, cmd, arg, in_size, out_size)
     }

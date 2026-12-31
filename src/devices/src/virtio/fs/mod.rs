@@ -10,6 +10,10 @@ mod device;
 #[allow(dead_code)]
 mod filesystem;
 pub mod fuse;
+#[cfg(target_os = "macos")]
+mod immutable;
+#[cfg(target_os = "macos")]
+pub use self::immutable::{RosettaFsConfig, RosettaProfile};
 mod inode_alloc;
 #[allow(dead_code)]
 mod multikey;
@@ -132,6 +136,11 @@ use descriptor_utils::Error as DescriptorError;
 
 #[derive(Debug)]
 pub enum FsError {
+    InvalidTagLength {
+        length: usize,
+        max: usize,
+    },
+    InvalidRosettaTag,
     /// The host does not implement the selected permission semantics.
     UnsupportedPermissionSemantics,
     /// Failed to decode protocol messages.

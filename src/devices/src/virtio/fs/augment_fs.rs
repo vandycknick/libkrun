@@ -24,8 +24,8 @@ use std::time::Duration;
 use utils::worker_message::WorkerMessage;
 
 use super::filesystem::{
-    Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply, ListxattrReply,
-    OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
+    Context, DirEntry, Entry, Extensions, FileSystem, FsOptions, GetxattrReply, IoctlReply,
+    ListxattrReply, OpenOptions, SetattrValid, ZeroCopyReader, ZeroCopyWriter,
 };
 use super::fuse;
 use super::inode_alloc::InodeAllocator;
@@ -762,7 +762,7 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
         arg: u64,
         in_size: u32,
         out_size: u32,
-    ) -> io::Result<Vec<u8>> {
+    ) -> io::Result<IoctlReply> {
         // We can't use nix::request_code_none here since it's system-dependent
         // and we need the value from Linux.
         const VIRTIO_IOC_EXIT_CODE_REQ: u32 = 0x7602;
@@ -778,7 +778,10 @@ impl<T: FileSystem<Inode = Inode, Handle = Handle>> FileSystem for AugmentFs<T> 
                 return Err(linux_errno::eperm());
             }
             exit_code.store(arg as i32, Ordering::SeqCst);
-            return Ok(Vec::new());
+            return Ok(IoctlReply {
+                result: 0,
+                data: Vec::new(),
+            });
         }
 
         self.inner

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 use std::ffi::CString;
 use std::io::IsTerminal;
@@ -71,6 +71,7 @@ fn os_error<E: std::fmt::Display>(action: &'static str) -> impl FnOnce(E) -> Con
 #[derive(Default)]
 #[non_exhaustive]
 pub struct DeviceRequirements {
+    pub fs_tag: Option<String>,
     /// Size of shared memory (DAX) window needed, if any.
     pub shm_size: Option<usize>,
     // TODO: unify fs and gpu shm into a single SHM abstraction
@@ -440,6 +441,23 @@ impl<'vmm> DeviceManager<'vmm> for MmioDeviceManager<'vmm> {
     }
 }
 
+fn validate_unique_fs_tags<'vmm>(
+    devices: &[Box<dyn AttachDevice<'vmm> + 'vmm>],
+) -> Result<(), ConfigurationError> {
+    let mut tags = HashSet::new();
+    for device in devices {
+        if let Some(tag) = device.requirements().fs_tag
+            && !tags.insert(tag)
+        {
+            return Err(ConfigurationError::invalid_arg(
+                "tag",
+                "duplicate filesystem tag",
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl sealed::Sealed for MmioDeviceManager<'_> {
     fn requirements(&self) -> Vec<DeviceRequirements> {
         self.devices.iter().map(|d| d.requirements()).collect()
@@ -455,6 +473,7 @@ impl sealed::Sealed for MmioDeviceManager<'_> {
             crossbeam_channel::Sender<utils::worker_message::WorkerMessage>,
         >,
     ) -> Result<(), ConfigurationError> {
+        validate_unique_fs_tags(&self.devices)?;
         for (i, device) in self.devices.into_iter().enumerate() {
             let mut ctx = AttachContext::new_mmio(
                 vmm,
@@ -537,6 +556,7 @@ impl sealed::Sealed for PciDeviceManager<'_> {
             crossbeam_channel::Sender<utils::worker_message::WorkerMessage>,
         >,
     ) -> Result<(), ConfigurationError> {
+        validate_unique_fs_tags(&self.devices)?;
         for (index, device) in self.devices.into_iter().enumerate() {
             let mut ctx = AttachContext::new_pci(vmm, event_manager, intc.clone(), index);
             device.attach(&mut ctx)?;
@@ -898,6 +918,7 @@ impl<'vmm> AttachDevice<'vmm> for FsDevice<'vmm> {
     #[cfg_attr(feature = "ffi", ffier(skip))]
     fn requirements(&self) -> DeviceRequirements {
         DeviceRequirements {
+            fs_tag: Some(self.tag.clone()),
             shm_size: self.shm_size,
             ..Default::default()
         }
@@ -938,6 +959,148 @@ impl<'vmm> AttachDevice<'vmm> for FsDevice<'vmm> {
         }
 
         ctx.register(self.inner)
+    }
+}
+
+/// The closed set of immutable Rosetta filesystem response profiles.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RosettaProfile {
+    CapturedCompatibilityV1,
+}
+
+/// Fully owned input used to construct one immutable Rosetta filesystem.
+pub struct RosettaFsConfig {
+    profile: RosettaProfile,
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    host_root: PathBuf,
+    translator_sha256: [u8; 32],
+    captured_result: i32,
+    captured_response: [u8; 1024],
+}
+
+impl std::fmt::Debug for RosettaFsConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RosettaFsConfig")
+            .field("profile", &self.profile)
+            .field("host_root", &"<redacted>")
+            .field("translator_sha256_len", &self.translator_sha256.len())
+            .field("captured_result", &self.captured_result)
+            .field("captured_response_len", &self.captured_response.len())
+            .finish()
+    }
+}
+
+impl RosettaFsConfig {
+    pub fn new(
+        profile: RosettaProfile,
+        host_root: PathBuf,
+        translator_sha256: &[u8],
+        captured_result: i32,
+        captured_response: &[u8],
+    ) -> Result<Self, ConfigurationError> {
+        let invalid_host_root = host_root.to_str().is_none_or(|path| {
+            path.is_empty() || path.len() > 4096 || path.as_bytes().contains(&0)
+        });
+        if !host_root.is_absolute() || invalid_host_root {
+            return Err(ConfigurationError::invalid_arg(
+                "host_root",
+                "expected an absolute UTF-8 path of at most 4096 bytes without NUL",
+            ));
+        }
+        if captured_result < 0 {
+            return Err(ConfigurationError::invalid_arg(
+                "captured_result",
+                "must be nonnegative",
+            ));
+        }
+        Ok(Self {
+            profile,
+            host_root,
+            translator_sha256: translator_sha256.try_into().map_err(|_| {
+                ConfigurationError::invalid_arg("translator_sha256", "expected 32 bytes")
+            })?,
+            captured_result,
+            captured_response: captured_response.try_into().map_err(|_| {
+                ConfigurationError::invalid_arg("captured_response", "expected 1024 bytes")
+            })?,
+        })
+    }
+}
+
+/// A dedicated immutable filesystem device for the `rosetta` mount tag.
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+pub struct RosettaFsDevice {
+    #[cfg(target_os = "macos")]
+    inner: Arc<Mutex<devices::virtio::Fs>>,
+}
+
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+impl RosettaFsDevice {
+    pub fn new(tag: &str, config: RosettaFsConfig) -> Result<Self, ConfigurationError> {
+        if tag != "rosetta" {
+            return Err(ConfigurationError::invalid_arg(
+                "tag",
+                "expected the reserved rosetta tag",
+            ));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let profile = match config.profile {
+                RosettaProfile::CapturedCompatibilityV1 => {
+                    devices::virtio::fs::RosettaProfile::CapturedCompatibilityV1
+                }
+            };
+            let config = devices::virtio::fs::RosettaFsConfig::from_host(
+                profile,
+                &config.host_root,
+                &config.translator_sha256,
+                config.captured_result,
+                &config.captured_response,
+            )
+            .map_err(|error| {
+                ConfigurationError::Internal(format!("Rosetta filesystem: {error}").into())
+            })?;
+            let fs =
+                devices::virtio::Fs::new_rosetta(tag.to_string(), config).map_err(|error| {
+                    ConfigurationError::Internal(format!("Rosetta filesystem: {error:?}").into())
+                })?;
+            Ok(Self {
+                inner: Arc::new(Mutex::new(fs)),
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = config;
+            Err(ConfigurationError::invalid_arg("rosetta", "requires macOS"))
+        }
+    }
+}
+
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+impl sealed::Device for RosettaFsDevice {}
+
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+impl<'vmm> AttachDevice<'vmm> for RosettaFsDevice {
+    fn requirements(&self) -> DeviceRequirements {
+        DeviceRequirements {
+            fs_tag: Some("rosetta".to_owned()),
+            ..Default::default()
+        }
+    }
+
+    fn attach(
+        self: Box<Self>,
+        ctx: &mut AttachContext<'_, 'vmm>,
+    ) -> Result<(), ConfigurationError> {
+        #[cfg(target_os = "macos")]
+        {
+            ctx.register(self.inner)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = ctx;
+            Err(ConfigurationError::invalid_arg("rosetta", "requires macOS"))
+        }
     }
 }
 
@@ -2633,7 +2796,97 @@ fn resolve_parent_dirs<'vmm, 'b>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use crate::api::device_builders::*;
+
+    #[test]
+    fn rosetta_config_validates_all_owned_fields() {
+        let valid = || {
+            RosettaFsConfig::new(
+                RosettaProfile::CapturedCompatibilityV1,
+                PathBuf::from("/synthetic/root"),
+                &[0; 32],
+                0,
+                &[0; 1024],
+            )
+        };
+        assert!(valid().is_ok());
+        assert!(matches!(
+            RosettaFsConfig::new(
+                RosettaProfile::CapturedCompatibilityV1,
+                PathBuf::from("relative"),
+                &[0; 32],
+                0,
+                &[0; 1024],
+            ),
+            Err(ConfigurationError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            RosettaFsConfig::new(
+                RosettaProfile::CapturedCompatibilityV1,
+                PathBuf::from("/synthetic/root"),
+                &[0; 31],
+                0,
+                &[0; 1024],
+            ),
+            Err(ConfigurationError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            RosettaFsConfig::new(
+                RosettaProfile::CapturedCompatibilityV1,
+                PathBuf::from("/synthetic/root"),
+                &[0; 32],
+                -1,
+                &[0; 1024],
+            ),
+            Err(ConfigurationError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            RosettaFsConfig::new(
+                RosettaProfile::CapturedCompatibilityV1,
+                PathBuf::from("/synthetic/root"),
+                &[0; 32],
+                0,
+                &[0; 1023],
+            ),
+            Err(ConfigurationError::InvalidArg(_))
+        ));
+    }
+
+    #[test]
+    fn rosetta_config_debug_redacts_source_and_payload_fields() {
+        let config = RosettaFsConfig::new(
+            RosettaProfile::CapturedCompatibilityV1,
+            PathBuf::from("/private/source-marker"),
+            &[0x42; 32],
+            7,
+            &[0x5a; 1024],
+        )
+        .unwrap();
+
+        let debug = format!("{config:?}");
+        assert!(debug.contains("host_root: \"<redacted>\""));
+        assert!(!debug.contains("source-marker"));
+        assert!(!debug.contains("66, 66"));
+        assert!(!debug.contains("90, 90"));
+    }
+
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    #[test]
+    fn device_manager_rejects_duplicate_filesystem_tags_before_attachment() {
+        let mut manager = MmioDeviceManager::new();
+        manager.add(FsDevice::new_null("same").unwrap());
+        manager.add(FsDevice::new_null("same").unwrap());
+        assert!(matches!(
+            validate_unique_fs_tags(&manager.devices),
+            Err(ConfigurationError::InvalidArg(_))
+        ));
+    }
+
+    #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+    #[test]
+    fn fs_device_rejects_oversized_tag_without_panicking() {
+        assert!(FsDevice::new(&"x".repeat(81), Path::new(".")).is_err());
+    }
 
     #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
     #[test]

@@ -33,6 +33,11 @@ use super::{CachePolicy, PermissionSemantics, defs, defs::uapi};
 use crate::BusWriteAction;
 use crate::virtio::InterruptTransport;
 
+#[cfg(target_os = "macos")]
+use crate::virtio::fs::immutable::{ImmutableRosettaFs, RosettaFsConfig};
+
+const VIRTIO_FS_TAG_LEN: usize = 36;
+
 // The passthrough backends' default attribute timeout.
 const DEFAULT_ATTR_TIMEOUT: Duration = Duration::from_secs(5);
 const SYNC_FEATURE: u64 = 1 << uapi::VIRTIO_FS_F_SYNC;
@@ -40,7 +45,7 @@ const SYNC_FEATURE: u64 = 1 << uapi::VIRTIO_FS_F_SYNC;
 #[derive(Copy, Clone)]
 #[repr(C, packed)]
 struct VirtioFsConfig {
-    tag: [u8; 36],
+    tag: [u8; VIRTIO_FS_TAG_LEN],
     num_request_queues: u32,
     notify_buf_size: u32,
     num_sync_queues: u32,
@@ -49,7 +54,7 @@ struct VirtioFsConfig {
 impl Default for VirtioFsConfig {
     fn default() -> Self {
         VirtioFsConfig {
-            tag: [0; 36],
+            tag: [0; VIRTIO_FS_TAG_LEN],
             num_request_queues: 0,
             notify_buf_size: 0,
             num_sync_queues: 0,
@@ -144,6 +149,8 @@ pub struct Fs {
     exit_code: Option<Arc<AtomicI32>>,
     #[cfg(target_os = "macos")]
     map_sender: Option<Sender<WorkerMessage>>,
+    #[cfg(target_os = "macos")]
+    rosetta: Option<RosettaFsConfig>,
     sync_queues: Vec<Arc<FsSyncQueue>>,
     sync_runtime: Option<Arc<FsSyncRuntime>>,
 }
@@ -157,6 +164,14 @@ impl Fs {
         virtual_entries: Vec<VirtualDirEntry<'static>>,
     ) -> super::Result<Fs> {
         let avail_features = (1u64 << VIRTIO_F_VERSION_1) | (1u64 << VIRTIO_RING_F_EVENT_IDX);
+
+        let tag_len = fs_id.len();
+        if tag_len > VIRTIO_FS_TAG_LEN {
+            return Err(FsError::InvalidTagLength {
+                length: tag_len,
+                max: VIRTIO_FS_TAG_LEN,
+            });
+        }
 
         let tag = fs_id.into_bytes();
         let mut config = VirtioFsConfig::default();
@@ -187,12 +202,31 @@ impl Fs {
             exit_code: None,
             #[cfg(target_os = "macos")]
             map_sender: None,
+            #[cfg(target_os = "macos")]
+            rosetta: None,
             sync_queues: Vec::new(),
             sync_runtime: None,
         };
         if !fs.set_permission_semantics(semantics) && fs.passthrough_cfg.is_some() {
             return Err(FsError::UnsupportedPermissionSemantics);
         }
+        Ok(fs)
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn new_rosetta(fs_id: String, config: RosettaFsConfig) -> super::Result<Fs> {
+        if fs_id != "rosetta" {
+            return Err(FsError::InvalidRosettaTag);
+        }
+        let mut fs = Self::new(
+            fs_id,
+            PermissionSemantics::LinuxComplete,
+            None,
+            true,
+            Vec::new(),
+        )?;
+        fs.allow_idmap = false;
+        fs.rosetta = Some(config);
         Ok(fs)
     }
 
@@ -443,6 +477,16 @@ impl VirtioDevice for Fs {
                     self.exit_code.clone(),
                 )))
             }
+            #[cfg(target_os = "macos")]
+            None if self.rosetta.is_some() => {
+                let config = self.rosetta.clone().ok_or(ActivateError::BadActivate)?;
+                FsServer::Rosetta(Server::new(AugmentFs::new(
+                    ImmutableRosettaFs::new(config),
+                    &inode_alloc,
+                    Vec::new(),
+                    None,
+                )))
+            }
             None => FsServer::Null(Server::new(AugmentFs::new(
                 NullFs,
                 &inode_alloc,
@@ -541,6 +585,81 @@ mod sync_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn new_fs(tag: String) -> Result<Fs, FsError> {
+        Fs::new(
+            tag,
+            PermissionSemantics::LinuxComplete,
+            None,
+            false,
+            Vec::<VirtualDirEntry<'static>>::new(),
+        )
+    }
+
+    fn tag_error(tag: String) -> FsError {
+        match new_fs(tag) {
+            Err(error) => error,
+            Ok(_) => panic!("oversized tag was accepted"),
+        }
+    }
+
+    #[test]
+    fn accepts_tag_at_protocol_limit() {
+        let tag = "x".repeat(VIRTIO_FS_TAG_LEN);
+        let fs = new_fs(tag.clone()).unwrap();
+
+        assert_eq!(fs.config.tag.as_slice(), tag.as_bytes());
+    }
+
+    #[test]
+    fn preserves_empty_tag() {
+        let fs = new_fs(String::new()).unwrap();
+
+        assert_eq!(fs.config.tag, [0; VIRTIO_FS_TAG_LEN]);
+    }
+
+    #[test]
+    fn rejects_tag_over_protocol_limit() {
+        let error = tag_error("x".repeat(VIRTIO_FS_TAG_LEN + 1));
+
+        assert!(matches!(
+            error,
+            FsError::InvalidTagLength {
+                length: 37,
+                max: VIRTIO_FS_TAG_LEN,
+            }
+        ));
+    }
+
+    #[test]
+    fn measures_multibyte_tag_in_bytes() {
+        let accepted = "é".repeat(VIRTIO_FS_TAG_LEN / 2);
+        let fs = new_fs(accepted.clone()).unwrap();
+        assert_eq!(fs.config.tag.as_slice(), accepted.as_bytes());
+
+        let rejected = "é".repeat(VIRTIO_FS_TAG_LEN / 2 + 1);
+        let error = tag_error(rejected);
+        assert!(matches!(
+            error,
+            FsError::InvalidTagLength {
+                length: 38,
+                max: VIRTIO_FS_TAG_LEN,
+            }
+        ));
+    }
+
+    #[test]
+    fn rejects_huge_tag_with_controlled_error() {
+        let error = tag_error("x".repeat(1_000_000));
+
+        assert!(matches!(
+            error,
+            FsError::InvalidTagLength {
+                length: 1_000_000,
+                max: VIRTIO_FS_TAG_LEN,
+            }
+        ));
+    }
 
     fn filesystem(shared_dir: Option<PathBuf>) -> Fs {
         Fs::new(

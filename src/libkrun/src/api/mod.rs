@@ -26,8 +26,6 @@ pub use device_builders::BlockDevice;
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 pub use device_builders::CachePolicy;
 #[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
-pub use device_builders::FsDevice;
-#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
 pub use device_builders::FsOverlay;
 #[cfg(all(unix, feature = "input"))]
 pub use device_builders::InputDevice;
@@ -50,8 +48,11 @@ pub use device_builders::RtcDevice;
 pub use device_builders::VhostUserDevice;
 pub use device_builders::{AttachDevice, DeviceManager, MmioDeviceManager, TsiFlags, VsockDevice};
 pub use device_builders::{ConsoleBuilder, ConsoleDevice, TermSize};
+#[cfg(not(any(feature = "tee", feature = "aws-nitro")))]
+pub use device_builders::{FsDevice, RosettaFsDevice};
 #[cfg(feature = "gpu")]
 pub use device_builders::{GpuCapset, GpuDevice};
+pub use device_builders::{RosettaFsConfig, RosettaProfile};
 #[cfg(all(feature = "gpu", target_os = "linux"))]
 pub use devices::virtio::CrossDomainChannel;
 #[cfg(not(feature = "tee"))]
