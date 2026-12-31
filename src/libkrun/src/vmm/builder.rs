@@ -1661,6 +1661,31 @@ pub fn build_microvm(
 }
 
 #[cfg(not(target_os = "windows"))]
+fn load_initrd(
+    guest_mem: &GuestMemoryMmap,
+    address: GuestAddress,
+    file: &mut File,
+    size: usize,
+) -> std::result::Result<InitrdConfig, StartMicrovmError> {
+    // Placement used the length observed when the payload was configured.
+    if file
+        .metadata()
+        .map_err(StartMicrovmError::InitrdRead)?
+        .len()
+        != size as u64
+    {
+        return Err(StartMicrovmError::InitrdRead(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "initramfs size changed after guest memory layout",
+        )));
+    }
+    guest_mem
+        .read_exact_volatile_from(address, file, size)
+        .map_err(|_| StartMicrovmError::InitrdLoad)?;
+    Ok(InitrdConfig { address, size })
+}
+
+#[cfg(not(target_os = "windows"))]
 fn load_external_kernel(
     guest_mem: &GuestMemoryMmap,
     arch_mem_info: &ArchMemoryInfo,
@@ -1804,17 +1829,19 @@ fn load_external_kernel(
     debug!("load_external_kernel: 0x{:x}", entry_addr.0);
 
     let initrd_config = if let Some(initramfs_path) = &external_kernel.initramfs_path {
-        let data = std::fs::read(initramfs_path).map_err(StartMicrovmError::InitrdRead)?;
+        let size = usize::try_from(external_kernel.initramfs_size).map_err(|error| {
+            StartMicrovmError::InitrdRead(io::Error::new(io::ErrorKind::InvalidData, error))
+        })?;
         if arch_mem_info.initrd_addr < kernel_end {
-            return Err(StartMicrovmError::InitrdDoesNotFit(kernel_end, data.len()));
+            return Err(StartMicrovmError::InitrdDoesNotFit(kernel_end, size));
         }
-        guest_mem
-            .write_slice(&data, GuestAddress(arch_mem_info.initrd_addr))
-            .map_err(|_| StartMicrovmError::InitrdLoad)?;
-        Some(InitrdConfig {
-            address: GuestAddress(arch_mem_info.initrd_addr),
-            size: data.len(),
-        })
+        let mut file = File::open(initramfs_path).map_err(StartMicrovmError::InitrdRead)?;
+        Some(load_initrd(
+            guest_mem,
+            GuestAddress(arch_mem_info.initrd_addr),
+            &mut file,
+            size,
+        )?)
     } else {
         None
     };
@@ -2881,6 +2908,71 @@ pub mod tests {
 
     use super::*;
     use crate::vmm::vmm_config::kernel_bundle::KernelBundle;
+
+    #[cfg(unix)]
+    #[test]
+    fn initrd_streams_into_guest_memory_without_overwriting_neighbors() {
+        use std::io::{Seek, SeekFrom, Write};
+        use vmm_sys_util::tempfile::TempFile;
+
+        let temporary = TempFile::new().unwrap();
+        let mut file = temporary.as_file().try_clone().unwrap();
+        let payload = [0x5a; 1024];
+        file.write_all(&payload).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0x1000), 0x4000)]).unwrap();
+        memory
+            .write_slice(&[0xcc; 0x4000], GuestAddress(0x1000))
+            .unwrap();
+        let loaded = load_initrd(&memory, GuestAddress(0x2000), &mut file, 1024).unwrap();
+        assert_eq!(loaded.address, GuestAddress(0x2000));
+        assert_eq!(loaded.size, payload.len());
+        let mut contents = [0; 0x4000];
+        memory
+            .read_slice(&mut contents, GuestAddress(0x1000))
+            .unwrap();
+        assert_eq!(&contents[0x1000..0x1400], &payload);
+        assert!(contents[..0x1000].iter().all(|byte| *byte == 0xcc));
+        assert!(contents[0x1400..].iter().all(|byte| *byte == 0xcc));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initrd_rejects_a_file_larger_than_guest_memory() {
+        use vmm_sys_util::tempfile::TempFile;
+
+        let temporary = TempFile::new().unwrap();
+        let mut file = temporary.as_file().try_clone().unwrap();
+        file.set_len(0x8000).unwrap();
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0x1000), 0x4000)]).unwrap();
+        assert!(matches!(
+            load_initrd(&memory, GuestAddress(0x1000), &mut file, 0x8000),
+            Err(StartMicrovmError::InitrdLoad)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initrd_rejects_resized_and_short_inputs() {
+        use std::io::{Seek, SeekFrom};
+        use vmm_sys_util::tempfile::TempFile;
+
+        let temporary = TempFile::new().unwrap();
+        let mut file = temporary.as_file().try_clone().unwrap();
+        file.set_len(4096).unwrap();
+        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 8192)]).unwrap();
+        for expected in [4095, 4097] {
+            assert!(matches!(
+                load_initrd(&memory, GuestAddress(0), &mut file, expected),
+                Err(StartMicrovmError::InitrdRead(_))
+            ));
+        }
+        file.seek(SeekFrom::Start(1)).unwrap();
+        assert!(matches!(
+            load_initrd(&memory, GuestAddress(0), &mut file, 4096),
+            Err(StartMicrovmError::InitrdLoad)
+        ));
+    }
 
     #[allow(unused)]
     fn default_guest_memory(

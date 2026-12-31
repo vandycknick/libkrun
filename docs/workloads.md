@@ -37,6 +37,7 @@ Boots standard operating system disk images (e.g. Fedora CoreOS, Ubuntu, Debian)
 
 Boots user-provided host kernel binaries and optional initramfs images directly, without using `libkrunfw`.
 
+- **External initramfs**: The image streams directly into guest RAM. On non-TEE x86_64 the load address is page-aligned below the MMIO gap, and the boot header records the exact payload length. No padding is required.
 - **Boot Source**: `Payload::load_external(kernel_path, format, initrd_path, cmdline)` / `krun_payload_load_external`.
 - **Supported Formats**: ELF (`KernelFormat::Elf`), raw binary (`KernelFormat::Raw`), and compressed images (`KernelFormat::PeGz`, `ImageBz2`, `ImageGz`, or `ImageZstd`).
 - **Container Runtimes (`crun`)**: `crun` supports booting custom guest kernels via OCI annotations (`run.oci.krun.kernel_path` and `run.oci.krun.initrd_path`).
