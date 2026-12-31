@@ -12,21 +12,7 @@ use devices::virtio::RuntimeGuestMemory;
 use vm_memory::GuestAddress;
 
 use crate::api::live::irq_probe::{Fixture, FixtureLayout, ProbeObservation};
-use std::fs::OpenOptions;
-use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-pub(crate) fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)
-        .map_err(|error| format!("{}: {error}", path.display()))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|error| error.to_string())
-}
-
+use crate::api::vmm_builder::native_device_probe::write_new;
 use crate::vmm::control::CpuCommandKind;
 use crate::vmm::execution::kvm::{KvmCpuState, KvmCpuTimePlan, KvmVmState, Segment, lapic_u32};
 use crate::vmm::execution::{

@@ -674,6 +674,7 @@ impl ManagedVmm {
         Ok(())
     }
 
+    #[cfg(feature = "native-execution-probe")]
     pub(crate) fn prepare_execution_release(
         &mut self,
         request: RequestId,
@@ -716,6 +717,7 @@ impl ManagedVmm {
         self.wait_execution_command(barrier)
     }
 
+    #[cfg(feature = "native-execution-probe")]
     pub(crate) fn release_prepared_execution(
         &mut self,
         request: RequestId,

@@ -472,6 +472,7 @@ impl PreparedDeviceInstall {
         })
     }
 
+    #[cfg(any(test, feature = "native-execution-probe"))]
     pub fn empty(binding: &StateBinding) -> Self {
         Self {
             binding: binding.clone(),

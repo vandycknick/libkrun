@@ -1,4 +1,13 @@
 #[cfg(all(
+    target_os = "linux",
+    target_arch = "x86_64",
+    feature = "blk",
+    feature = "net",
+    not(any(feature = "tee", feature = "aws-nitro"))
+))]
+#[doc(hidden)]
+pub mod native_device_probe;
+#[cfg(all(
     not(any(feature = "tee", feature = "aws-nitro")),
     any(
         all(
@@ -9,6 +18,7 @@
     )
 ))]
 pub(crate) mod restored;
+
 use std::marker::PhantomData;
 #[cfg(not(target_os = "windows"))]
 use std::os::fd::{AsRawFd, BorrowedFd};

@@ -207,12 +207,47 @@ impl<'ctx, 'vmm> AttachContext<'ctx, 'vmm> {
             .to_owned();
         self.register_named(name, device)
     }
-    fn register_named(
+    pub(crate) fn register_named(
         &mut self,
         id: String,
         device: Arc<Mutex<dyn VirtioDevice>>,
     ) -> Result<(), ConfigurationError> {
         (self.register_fn)(self.vmm, id, self.intc.clone(), device)
+    }
+
+    #[cfg(all(unix, not(feature = "tee")))]
+    pub(crate) fn retain_balloon_binding(
+        &mut self,
+        binding: BalloonBinding,
+    ) -> Result<(), ConfigurationError> {
+        self.vmm
+            .bindings
+            .as_mut()
+            .ok_or_else(|| ConfigurationError::invalid_arg("balloon", "requires managed control"))?
+            .balloons
+            .push(binding);
+        Ok(())
+    }
+
+    #[cfg(all(unix, not(feature = "tee")))]
+    pub(crate) fn retain_generation_binding(
+        &mut self,
+        binding: GenerationBinding,
+    ) -> Result<(), ConfigurationError> {
+        binding
+            .bind(self.vmm)
+            .map_err(|e| ConfigurationError::Internal(e.into()))?;
+        let bindings = self.vmm.bindings.as_mut().ok_or_else(|| {
+            ConfigurationError::invalid_arg("generation", "requires managed control")
+        })?;
+        if bindings.generation.is_some() {
+            return Err(ConfigurationError::invalid_arg(
+                "generation",
+                "duplicate generation binding",
+            ));
+        }
+        bindings.generation = Some(binding);
+        Ok(())
     }
 
     /// Subscribe a device to the event loop for epoll-based I/O.
@@ -388,7 +423,7 @@ pub trait AttachDevice<'vmm>: sealed::Device + Send + 'vmm {
     -> Result<(), ConfigurationError>;
 }
 
-mod sealed {
+pub(crate) mod sealed {
     use super::{ConfigurationError, DeviceRequirements, EventManager, IrqChip, Vmm};
 
     pub trait Device {}
@@ -2979,13 +3014,7 @@ impl<'a> AttachDevice<'a> for ManagedBalloonDevice {
         ctx.subscribe_events(self.inner.clone())?;
 
         ctx.register_named("balloon".into(), self.inner.clone())?;
-        ctx.vmm
-            .bindings
-            .as_mut()
-            .ok_or_else(|| ConfigurationError::invalid_arg("balloon", "requires managed control"))?
-            .balloons
-            .push(BalloonBinding::new(self.inner));
-        Ok(())
+        ctx.retain_balloon_binding(BalloonBinding::new(self.inner))
     }
 }
 /// The config-only generation device. It has no backend worker or host DMA path.
@@ -3040,17 +3069,7 @@ impl<'a> AttachDevice<'a> for GenerationDevice {
         }
         let binding = GenerationBinding::new(self.inner.clone());
         ctx.register_named(DEVICE_ID.into(), self.inner)?;
-        binding
-            .bind(ctx.vmm)
-            .map_err(|e| ConfigurationError::Internal(e.into()))?;
-        ctx.vmm
-            .bindings
-            .as_mut()
-            .ok_or_else(|| {
-                ConfigurationError::invalid_arg("generation", "requires managed control")
-            })?
-            .generation = Some(binding);
-        Ok(())
+        ctx.retain_generation_binding(binding)
     }
 }
 

@@ -91,3 +91,24 @@ devices = { package = "krun-devices", version = "=0.1.0-2.0.0", path = "../devic
 [lib]
 name = "krun"
 crate-type = ["cdylib", "lib"]
+
+[[example]]
+name = "native-control-probe"
+path = "examples/native_control_probe.rs"
+required-features = ["native-control-probe"]
+test = false
+bench = false
+
+[[example]]
+name = "native-execution-probe"
+path = "examples/native_execution_probe.rs"
+required-features = ["native-execution-probe"]
+test = false
+bench = false
+
+[[example]]
+name = "native-device-probe"
+path = "examples/native_device_probe.rs"
+required-features = ["blk", "net"]
+test = false
+bench = false
