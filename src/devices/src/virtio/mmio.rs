@@ -80,12 +80,6 @@ pub struct MmioTransportState {
 }
 
 impl MmioTransportState {
-    #[cfg(feature = "tee")]
-    pub fn validate_payload_binding(&self, _payload: &[u8]) -> Result<(), ProviderFault> {
-        Err(ProviderFault::Unsupported)
-    }
-
-    #[cfg(not(feature = "tee"))]
     pub fn validate_payload_binding(&self, payload: &[u8]) -> Result<(), ProviderFault> {
         let mut reader = utils::state::Reader::new(payload);
         let valid = (|| {
@@ -94,6 +88,10 @@ impl MmioTransportState {
                 TYPE_RNG => (
                     crate::virtio::rng::device::RNG_STATE_MAGIC,
                     crate::virtio::rng::device::RNG_STATE_SCHEMA,
+                ),
+                crate::virtio::generation::DEVICE_TYPE => (
+                    crate::virtio::generation::GENERATION_STATE_MAGIC,
+                    crate::virtio::generation::GENERATION_STATE_SCHEMA,
                 ),
                 _ => return Err(utils::state::Error::Invalid("device state kind")),
             };
@@ -228,7 +226,7 @@ struct MmioInterruptInner {
 pub struct MmioInterrupt(Arc<MmioInterruptInner>);
 
 impl MmioInterrupt {
-    fn new(intc: IrqChip, log_target: String) -> Result<Self, CreateMmioTransportError> {
+    pub(crate) fn new(intc: IrqChip, log_target: String) -> Result<Self, CreateMmioTransportError> {
         let event = EventFd::new(0).map_err(CreateMmioTransportError::CreateInterruptEventFd)?;
         Ok(Self::with_event(intc, log_target, Arc::new(event)))
     }
@@ -247,8 +245,17 @@ impl MmioInterrupt {
         }))
     }
 
-    fn device_interrupt(&self) -> InterruptTransport {
+    pub(crate) fn device_interrupt(&self) -> InterruptTransport {
         InterruptTransport::from_handler(Arc::new(self.clone()))
+    }
+
+    pub(crate) fn publish_config_change(&self) {
+        self.0.config_generation.fetch_add(1, Ordering::SeqCst);
+        drop(self.publish_cause(VIRTIO_MMIO_INT_CONFIG));
+    }
+
+    pub(crate) fn try_signal_config_change(&self) -> Result<(), crate::Error> {
+        self.try_signal_status(VIRTIO_MMIO_INT_CONFIG)
     }
 
     pub fn config_generation(&self) -> u32 {
@@ -267,7 +274,7 @@ impl MmioInterrupt {
         &self.0.event
     }
 
-    fn intc(&self) -> &IrqChip {
+    pub(crate) fn intc(&self) -> &IrqChip {
         &self.0.intc
     }
 
@@ -337,7 +344,7 @@ impl MmioInterrupt {
     /// use a direct, level-based injection (currently only riscv64's
     /// `KvmAia`), mirroring how QEMU's `virtio_mmio_update_irq()` recomputes
     /// and re-asserts the IRQ line's level on every ack.
-    fn on_ack(&self, acked: u32) -> Result<(), crate::Error> {
+    pub(crate) fn on_ack(&self, acked: u32) -> Result<(), crate::Error> {
         let mut guard = self.0.status.lock().unwrap_or_else(|e| e.into_inner());
         *guard &= !(acked as usize);
         if *guard == 0 {
@@ -354,6 +361,10 @@ impl MmioInterrupt {
 }
 
 impl InterruptHandler for MmioInterrupt {
+    fn mmio(&self) -> Option<&MmioInterrupt> {
+        Some(self)
+    }
+
     fn try_signal(&self, interrupt: InterruptType) -> Result<(), crate::Error> {
         let (status, name) = match interrupt {
             InterruptType::UsedQueue => (VIRTIO_MMIO_INT_VRING, "signal_used_queue"),
@@ -3161,5 +3172,384 @@ pub(crate) mod tests {
         assert!(vsock.lock().expect("retained vsock owner").is_activated());
         assert!(transport.capture_device_state(stop.key).is_err());
         assert!(transport.capture_transport(stop.key).is_err());
+    }
+    fn probe_generation_driver(transport: &mut MmioTransport) {
+        set_device_status(transport, device_status::ACKNOWLEDGE);
+        set_device_status(
+            transport,
+            device_status::ACKNOWLEDGE | device_status::DRIVER,
+        );
+        transport.write(0, 0x24, &1u32.to_le_bytes());
+        transport.write(0, 0x20, &1u32.to_le_bytes());
+        let negotiated =
+            device_status::ACKNOWLEDGE | device_status::DRIVER | device_status::FEATURES_OK;
+        set_device_status(transport, negotiated);
+        for (offset, value) in [
+            (0x38, 1u32),
+            (0x80, 0x100),
+            (0x90, 0x200),
+            (0xa0, 0x300),
+            (0x44, 1),
+        ] {
+            transport.write(0, offset, &value.to_le_bytes());
+        }
+        set_device_status(transport, negotiated | device_status::DRIVER_OK);
+        transport.write(0, 0x104, &13u32.to_le_bytes());
+    }
+
+    #[test]
+    fn generation_guest_reset_reprobe_is_terminal_and_native_stop_settles() {
+        use crate::virtio::generation::{
+            Generation, GenerationError, GenerationFailure, GenerationObservation,
+            GenerationRequest,
+        };
+        use polly::event_manager::{BarrierGeneration, OperationId};
+        use std::time::Duration;
+
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let device = Arc::new(Mutex::new(Generation::new()));
+        let mut transport =
+            MmioTransport::new(memory, DummyIrqChip::new().into(), device.clone()).unwrap();
+        transport.set_irq_line(5);
+        transport.set_attachment_address(0xd000).unwrap();
+        probe_generation_driver(&mut transport);
+        let running_status = transport.state.device_status;
+        let event = transport.queue_evts()[0].clone();
+        let barrier = |operation| BarrierRequest {
+            key: BarrierKey {
+                operation: OperationId(operation),
+                generation: BarrierGeneration(1),
+            },
+            deadline: Instant::now() + Duration::from_secs(60),
+        };
+        let pause = barrier(1);
+        transport.begin_quiesce(pause).unwrap();
+        assert!(transport.poll_quiesce(pause.key).unwrap().is_ready());
+        let attempt = device
+            .lock()
+            .expect("generation owner")
+            .prepare(
+                pause.key,
+                GenerationRequest::FreshIdentity([0x5a; 16]),
+                pause.deadline,
+            )
+            .unwrap();
+        let resume = barrier(2);
+        transport.begin_resume(resume).unwrap();
+        assert!(transport.poll_resume(resume.key).unwrap().is_ready());
+
+        set_device_status(&mut transport, 0);
+        // Exercise the actual guest reprobe before inspecting the failure so
+        // the regression also catches activation through a falsely reset bus.
+        probe_generation_driver(&mut transport);
+        assert_eq!(
+            transport.state.device_status,
+            running_status | device_status::FAILED
+        );
+        assert!(device.lock().expect("generation owner").is_activated());
+        assert!(transport.state.queues.is_none());
+        assert!(Arc::ptr_eq(&event, &transport.queue_evts()[0]));
+        assert_eq!(
+            attempt.observe(Instant::now()),
+            GenerationObservation::Failed(GenerationFailure::Reset)
+        );
+        assert_eq!(
+            device.lock().expect("generation owner").snapshot().request,
+            attempt.request()
+        );
+        assert_eq!(transport.interrupt_transport().config_generation(), 1);
+
+        for _ in 0..2 {
+            set_device_status(&mut transport, 0);
+            probe_generation_driver(&mut transport);
+            transport.write(0, 0x104, &13u32.to_le_bytes());
+            for index in 0..4 {
+                transport.write(0, 0x128 + index * 4, &0x5a5a5a5au32.to_le_bytes());
+            }
+            transport.write(0, 0x124, &0u32.to_le_bytes());
+            transport.write(0, 0x120, &(attempt.request().sequence as u32).to_le_bytes());
+            assert_eq!(
+                transport.state.device_status,
+                running_status | device_status::FAILED
+            );
+            assert_eq!(
+                attempt.observe(Instant::now()),
+                GenerationObservation::Failed(GenerationFailure::Reset)
+            );
+            assert_eq!(
+                device
+                    .lock()
+                    .expect("generation owner")
+                    .snapshot()
+                    .committed,
+                None
+            );
+        }
+
+        let failed_cut = barrier(3);
+        transport.begin_quiesce(failed_cut).unwrap();
+        assert!(transport.poll_quiesce(failed_cut.key).unwrap().is_ready());
+        assert_eq!(
+            transport
+                .capture_transport(failed_cut.key)
+                .unwrap()
+                .device_status,
+            running_status | device_status::FAILED
+        );
+        assert_eq!(
+            transport
+                .capture_device_state(failed_cut.key)
+                .unwrap_err()
+                .fault,
+            ProviderFault::InvalidTransition
+        );
+        assert!(matches!(
+            device.lock().expect("generation owner").prepare(
+                failed_cut.key,
+                GenerationRequest::ClockOnly,
+                failed_cut.deadline
+            ),
+            Err(GenerationError::Failed(GenerationFailure::Reset))
+        ));
+        let stop = barrier(4);
+        assert!(transport.poll_stop(stop).unwrap().is_ready());
+        assert!(transport.poll_stop(stop).unwrap().is_ready());
+        assert_eq!(transport.lifecycle_snapshot().stage, ProviderStage::Stopped);
+        assert!(transport.state.queues.is_none());
+        let returned = transport.escrow.returned.as_ref().unwrap();
+        assert_eq!(returned.len(), 1);
+        assert!(Arc::ptr_eq(&returned[0].event, &event));
+        assert!(transport.capture_transport(stop.key).is_err());
+    }
+
+    #[test]
+    fn generation_inactive_prepared_guest_reset_is_terminal_and_native_stop_settles() {
+        use crate::virtio::generation::{
+            Generation, GenerationError, GenerationFailure, GenerationObservation,
+            GenerationRequest,
+        };
+        use polly::event_manager::{BarrierGeneration, OperationId};
+        use std::time::Duration;
+
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let device = Arc::new(Mutex::new(Generation::new()));
+        let mut transport =
+            MmioTransport::new(memory, DummyIrqChip::new().into(), device.clone()).unwrap();
+        transport.set_irq_line(5);
+        transport.set_attachment_address(0xd000).unwrap();
+        device
+            .lock()
+            .expect("generation owner")
+            .bind_interrupt(transport.interrupt_transport().clone())
+            .unwrap();
+        let barrier = |operation| BarrierRequest {
+            key: BarrierKey {
+                operation: OperationId(operation),
+                generation: BarrierGeneration(1),
+            },
+            deadline: Instant::now() + Duration::from_secs(60),
+        };
+        let pause = barrier(1);
+        transport.begin_quiesce(pause).unwrap();
+        assert!(transport.poll_quiesce(pause.key).unwrap().is_ready());
+        let attempt = device
+            .lock()
+            .expect("generation owner")
+            .prepare(
+                pause.key,
+                GenerationRequest::FreshIdentity([0x6b; 16]),
+                pause.deadline,
+            )
+            .unwrap();
+        let resume = barrier(2);
+        transport.begin_resume(resume).unwrap();
+        assert!(transport.poll_resume(resume.key).unwrap().is_ready());
+        assert!(!device.lock().expect("generation owner").is_activated());
+
+        for _ in 0..3 {
+            set_device_status(&mut transport, 0);
+            probe_generation_driver(&mut transport);
+            assert_eq!(transport.state.device_status, device_status::FAILED);
+            assert!(!device.lock().expect("generation owner").is_activated());
+            assert_eq!(transport.state.queues.as_ref().unwrap().len(), 1);
+            assert_eq!(
+                attempt.observe(Instant::now()),
+                GenerationObservation::Failed(GenerationFailure::Reset)
+            );
+            assert_eq!(
+                device.lock().expect("generation owner").snapshot().request,
+                attempt.request()
+            );
+        }
+        let failed_cut = barrier(3);
+        transport.begin_quiesce(failed_cut).unwrap();
+        assert!(transport.poll_quiesce(failed_cut.key).unwrap().is_ready());
+        assert_eq!(
+            transport
+                .capture_transport(failed_cut.key)
+                .unwrap()
+                .device_status,
+            device_status::FAILED
+        );
+        assert_eq!(
+            transport
+                .capture_device_state(failed_cut.key)
+                .unwrap_err()
+                .fault,
+            ProviderFault::InvalidTransition
+        );
+        assert!(matches!(
+            device.lock().expect("generation owner").prepare(
+                failed_cut.key,
+                GenerationRequest::FreshIdentity([0x7c; 16]),
+                failed_cut.deadline
+            ),
+            Err(GenerationError::Failed(GenerationFailure::Reset))
+        ));
+        let stop = barrier(4);
+        assert!(transport.poll_stop(stop).unwrap().is_ready());
+        assert!(transport.poll_stop(stop).unwrap().is_ready());
+        assert_eq!(transport.lifecycle_snapshot().stage, ProviderStage::Stopped);
+    }
+
+    #[test]
+    fn generation_prepublication_guest_reset_allows_clean_reprobe() {
+        use crate::virtio::generation::{Generation, GenerationTuple, ProcessedGeneration};
+
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let device = Arc::new(Mutex::new(Generation::new()));
+        let mut transport =
+            MmioTransport::new(memory, DummyIrqChip::new().into(), device.clone()).unwrap();
+        transport.set_irq_line(5);
+        probe_generation_driver(&mut transport);
+        let running_status = transport.state.device_status;
+        transport.write(0, 0x128, &0x5a5a5a5au32.to_le_bytes());
+        let interrupt = transport.interrupt_transport().clone();
+        interrupt.publish_config_change();
+        for _ in 0..3 {
+            set_device_status(&mut transport, 0);
+            assert_eq!(transport.state.device_status, device_status::INIT);
+            assert!(!device.lock().expect("generation owner").is_activated());
+            assert_eq!(device.lock().expect("generation owner").acked_features(), 0);
+            let snapshot = device.lock().expect("generation owner").snapshot();
+            assert_eq!(snapshot.request, GenerationTuple::default());
+            assert_eq!(snapshot.processed, ProcessedGeneration::default());
+            assert_eq!(snapshot.driver_status, 0);
+            assert_eq!(snapshot.attempt, None);
+            assert_eq!(interrupt.status(), 0);
+            assert_eq!(interrupt.config_generation(), 1);
+            assert!(!transport.state.queues.as_ref().unwrap()[0].ready);
+        }
+        probe_generation_driver(&mut transport);
+        assert_eq!(transport.state.device_status, running_status);
+        assert!(device.lock().expect("generation owner").is_activated());
+        assert_eq!(
+            device
+                .lock()
+                .expect("generation owner")
+                .snapshot()
+                .driver_status,
+            13
+        );
+    }
+
+    #[test]
+    fn config_publication_counter_is_shared_wraps_and_survives_reset() {
+        use crate::virtio::generation::Generation;
+
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let device = Arc::new(Mutex::new(Generation::new()));
+        let mut transport = MmioTransport::new(memory, DummyIrqChip::new().into(), device).unwrap();
+        transport.set_irq_line(5);
+        set_device_status(&mut transport, device_status::ACKNOWLEDGE);
+        set_device_status(
+            &mut transport,
+            device_status::ACKNOWLEDGE | device_status::DRIVER,
+        );
+        transport.write(0, 0x24, &1u32.to_le_bytes());
+        transport.write(0, 0x20, &1u32.to_le_bytes());
+        let negotiated =
+            device_status::ACKNOWLEDGE | device_status::DRIVER | device_status::FEATURES_OK;
+        set_device_status(&mut transport, negotiated);
+        for (offset, value) in [
+            (0x38, 1u32),
+            (0x80, 0x100),
+            (0x90, 0x200),
+            (0xa0, 0x300),
+            (0x44, 1),
+        ] {
+            transport.write(0, offset, &value.to_le_bytes());
+        }
+        set_device_status(&mut transport, negotiated | device_status::DRIVER_OK);
+        assert!(transport.locked_device().is_activated());
+        let interrupt = transport.interrupt_transport().clone();
+        assert!(interrupt.same_binding(transport.interrupt_transport()));
+        interrupt
+            .0
+            .config_generation
+            .store(u32::MAX, Ordering::SeqCst);
+        interrupt.publish_config_change();
+        assert_eq!(interrupt.config_generation(), 0);
+        assert_eq!(interrupt.status(), VIRTIO_MMIO_INT_CONFIG as usize);
+        interrupt.publish_config_change();
+        interrupt.try_signal_config_change().unwrap();
+        interrupt.try_signal_config_change().unwrap();
+        let mut bytes = [0; 4];
+        transport.read(0, 0xfc, &mut bytes);
+        assert_eq!(u32::from_le_bytes(bytes), 1);
+        transport.write(0, 0x64, &VIRTIO_MMIO_INT_CONFIG.to_le_bytes());
+        assert_eq!(interrupt.status(), 0);
+        assert_eq!(interrupt.config_generation(), 1);
+        transport.set_device_status(0);
+        transport.read(0, 0xfc, &mut bytes);
+        assert_eq!(u32::from_le_bytes(bytes), 1);
+    }
+
+    #[test]
+    fn config_counter_capture_apply_use_only_existing_serialized_field() {
+        use crate::virtio::generation::Generation;
+        use polly::event_manager::{BarrierGeneration, OperationId};
+        use std::time::Duration;
+
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let mut transport = MmioTransport::new(
+            memory,
+            DummyIrqChip::new().into(),
+            Arc::new(Mutex::new(Generation::new())),
+        )
+        .unwrap();
+        transport.set_irq_line(5);
+        transport.set_attachment_address(0xd000).unwrap();
+        let interrupt = transport.interrupt_transport().clone();
+        interrupt.publish_config_change();
+        let request = BarrierRequest {
+            key: BarrierKey {
+                operation: OperationId(1),
+                generation: BarrierGeneration(1),
+            },
+            deadline: Instant::now() + Duration::from_secs(60),
+        };
+        transport.begin_quiesce(request).unwrap();
+        assert!(transport.poll_quiesce(request.key).unwrap().is_ready());
+        let mut state = transport.capture_transport(request.key).unwrap();
+        assert_eq!(state.config_generation, 1);
+        state.config_generation = 42;
+        transport.apply_transport(&state).unwrap();
+        assert_eq!(interrupt.config_generation(), 42);
+        assert_eq!(
+            transport
+                .capture_transport(request.key)
+                .unwrap()
+                .config_generation,
+            42
+        );
+        interrupt.publish_config_change();
+        assert_eq!(
+            transport
+                .capture_transport(request.key)
+                .unwrap()
+                .config_generation,
+            43
+        );
     }
 }
