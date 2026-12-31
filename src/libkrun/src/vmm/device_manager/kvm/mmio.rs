@@ -5,7 +5,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
 
-use crate::vmm::device_manager::irq::{IrqAllocator, IrqsExhausted};
+use crate::vmm::device_manager::irq::{IrqAllocator, IrqsExhausted, X86_MANAGED_MMIO_IRQ_MAX};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::thread::{self, JoinHandle};
@@ -394,7 +394,7 @@ impl MMIODeviceManager {
             // Saved guests retain their GSI topology, including the old x86 shared line.
             if let Some(index) = self.routes.iter().position(|route| route.gsi == irq) {
                 if cfg!(target_arch = "x86_64")
-                    && matches!(irq, 15 | arch::IRQ_MAX)
+                    && matches!(irq, X86_MANAGED_MMIO_IRQ_MAX | arch::IRQ_MAX)
                     && self.device_info.iter().any(|(kind, info)| {
                         matches!(kind, DeviceType::Virtio(_)) && info._irq == irq
                     })

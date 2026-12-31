@@ -816,6 +816,14 @@ pub(crate) enum ControlMode {
 
 #[cfg(unix)]
 impl ControlMode {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    fn irq_limit(self, pci_enabled: bool) -> u32 {
+        match self {
+            Self::Managed if !pci_enabled => device_manager::irq::X86_MANAGED_MMIO_IRQ_MAX,
+            _ => arch::IRQ_MAX,
+        }
+    }
+
     fn accepts(
         self,
         requirement: &crate::api::device_builders::DeviceRequirements,
@@ -1301,7 +1309,11 @@ pub(crate) fn build_microvm(
 
     // Every device manager draws its interrupt lines from this one allocator,
     // so that devices on different transports never share a line.
-    let irq_allocator = IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, arch::IRQ_RESERVED);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    let irq_limit = mode.irq_limit(pci_enabled);
+    #[cfg(not(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee"))))]
+    let irq_limit = arch::IRQ_MAX;
+    let irq_allocator = IrqAllocator::new(arch::IRQ_BASE, irq_limit, arch::IRQ_RESERVED);
 
     #[cfg(all(
         target_arch = "x86_64",
@@ -3139,6 +3151,20 @@ pub mod tests {
 
     use crate::vmm::builder::*;
     use crate::vmm::vmm_config::kernel_bundle::KernelBundle;
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    #[test]
+    fn managed_mmio_shares_irq_15_without_claiming_the_rtc() {
+        let last = ControlMode::Managed.irq_limit(false);
+        let irqs = IrqAllocator::new(arch::IRQ_BASE, last, arch::IRQ_RESERVED);
+        for irq in [5, 6, 7, 9, 10, 11, 12, 13, 14, 15] {
+            assert_eq!(irqs.alloc_with_last(), Ok((irq, irq == 15)));
+        }
+        assert!(irqs.alloc().is_err());
+        assert_eq!(ControlMode::Managed.irq_limit(true), arch::IRQ_MAX);
+        assert_eq!(ControlMode::Queued.irq_limit(false), arch::IRQ_MAX);
+        assert_eq!(ControlMode::Queued.irq_limit(true), arch::IRQ_MAX);
+    }
 
     #[test]
     fn console_override_respects_argument_boundaries() {

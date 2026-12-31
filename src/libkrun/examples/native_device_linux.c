@@ -95,8 +95,8 @@ static void *disk_worker(void *opaque) {
     close(fd); return NULL;
 }
 static int rng_fd = -1;
-/* rng0 plus IRQ_MAX - IRQ_BASE padding devices on x86 (GSIs 5 through 23). */
-#define RNG_PROVIDER_LIMIT 19
+/* rng0 plus X86_MANAGED_MMIO_IRQ_MAX - IRQ_BASE padding devices. */
+#define RNG_PROVIDER_LIMIT 11
 static char rng_providers[RNG_PROVIDER_LIMIT][64], rng_initial[512];
 static unsigned rng_provider_count, rng_active;
 static uint64_t rng_bytes[RNG_PROVIDER_LIMIT];

@@ -36,6 +36,7 @@ use crate::api::vmm_builder::VmmBuilder;
 use crate::vmm::builder::restore::build_restore_prepared;
 use crate::vmm::control::{ControlReply, PauseOwner, PauseToken, RequestId, RequestKind};
 use crate::vmm::control::{GenerationAuthority, GenerationMode, GenerationTicket};
+use crate::vmm::device_manager::irq::X86_MANAGED_MMIO_IRQ_MAX;
 use crate::vmm::device_manager::quiescence::ManagerFault;
 use crate::vmm::execution::device_restore::{
     DeviceEnvelope, RestoreDeviceBinding, ValidatedDevices,
@@ -1180,7 +1181,7 @@ fn resources(
         "hvc0",
         Console::new(ports).map_err(|error| format!("console: {error:?}"))?,
     ));
-    for index in 0..(arch::IRQ_MAX - arch::IRQ_BASE) {
+    for index in 0..(X86_MANAGED_MMIO_IRQ_MAX - arch::IRQ_BASE) {
         result.push(resource(
             &format!("rng-line-padding-{index}"),
             Rng::new().map_err(|error| format!("IRQ padding RNG: {error:?}"))?,
