@@ -305,9 +305,12 @@ mod tests {
             _cmdline: &mut kernel_cmdline::Cmdline,
             type_id: u32,
         ) -> Result<u64> {
-            let mmio_device =
-                devices::virtio::MmioTransport::new(guest_mem, DummyIrqChip::new().into(), device)
-                    .unwrap();
+            let mmio_device = devices::virtio::MmioTransport::new(
+                devices::virtio::RuntimeGuestMemory::untracked(guest_mem).unwrap(),
+                DummyIrqChip::new().into(),
+                device,
+            )
+            .unwrap();
             let (mmio_base, _irq) = self.register_mmio_device(mmio_device, type_id)?;
             Ok(mmio_base)
         }
@@ -363,7 +366,7 @@ mod tests {
 
         fn activate(
             &mut self,
-            _mem: GuestMemoryMmap,
+            _mem: devices::virtio::RuntimeGuestMemory,
             _interrupt: InterruptTransport,
             _queues: Vec<DeviceQueue>,
         ) -> ActivateResult {

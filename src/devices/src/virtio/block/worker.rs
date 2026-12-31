@@ -1,10 +1,11 @@
-use crate::virtio::descriptor_utils::{Reader, Writer};
+use crate::virtio::descriptor_utils::{DescriptorChainSnapshot, Reader, Writer};
 
 use super::super::DeviceQueue;
 use super::device::{CacheType, DiskProperties};
 use crate::virtio::DescriptorChain;
 
 use crate::virtio::InterruptTransport;
+use crate::virtio::RuntimeGuestMemory;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::collections::TryReserveError;
 use std::io::{self, Write};
@@ -19,7 +20,7 @@ use utils::eventfd::{EFD_NONBLOCK, EventFd};
 #[cfg(target_os = "windows")]
 use utils::windows::AsRawFd;
 use virtio_bindings::virtio_blk::*;
-use vm_memory::{ByteValued, GuestAddress, GuestMemoryMmap};
+use vm_memory::{ByteValued, GuestAddress};
 
 #[allow(dead_code)]
 #[derive(Debug)]
@@ -181,7 +182,7 @@ fn allocate_read_buffer(len: usize) -> result::Result<Vec<u8>, TryReserveError> 
     Ok(buffer)
 }
 
-fn write_read_completion(mem: &GuestMemoryMmap, completion: ReadCompletion) -> (u16, u32) {
+fn write_read_completion(mem: &RuntimeGuestMemory, completion: ReadCompletion) -> (u16, u32) {
     let head_index = completion.job.head_index;
     let mut writer = match Writer::from_guest_buffers(mem, completion.job.buffers.iter().copied()) {
         Ok(writer) => writer,
@@ -221,9 +222,10 @@ fn write_read_completion(mem: &GuestMemoryMmap, completion: ReadCompletion) -> (
 }
 
 pub struct BlockWorker {
+    descriptors: DescriptorChainSnapshot,
     device_queue: DeviceQueue,
     interrupt: InterruptTransport,
-    mem: GuestMemoryMmap,
+    mem: RuntimeGuestMemory,
     disk: DiskProperties,
     stop_fd: EventFd,
     parallel_reads: bool,
@@ -234,13 +236,14 @@ impl BlockWorker {
     pub fn new(
         device_queue: DeviceQueue,
         interrupt: InterruptTransport,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         disk: DiskProperties,
         stop_fd: EventFd,
         parallel_reads: bool,
         read_pool_size: Option<NonZeroUsize>,
     ) -> Self {
         Self {
+            descriptors: DescriptorChainSnapshot::new(device_queue.queue.get_max_size()),
             device_queue,
             interrupt,
             mem,
@@ -389,18 +392,21 @@ impl BlockWorker {
 
     fn dispatch_request(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &RuntimeGuestMemory,
         read_pool: Option<&mut ReadPool>,
         head: DescriptorChain<'_>,
     ) {
         let head_index = head.index;
-        let buffers: Vec<_> = head
-            .clone()
-            .into_iter()
-            .writable()
-            .map(|desc| (desc.addr, desc.len))
-            .collect();
-        let mut writer = match Writer::from_guest_buffers(mem, buffers.iter().copied()) {
+        let chain = match self.descriptors.read(head) {
+            Ok(chain) => chain,
+            Err(error) => {
+                error!("invalid block request descriptors: {error:?}");
+                self.add_used(head_index, 0);
+                self.signal_used_queue();
+                return;
+            }
+        };
+        let mut writer = match Writer::from_validated(mem, &chain) {
             Ok(writer) => writer,
             Err(e) => {
                 error!("invalid descriptor chain: {e:?}");
@@ -415,7 +421,7 @@ impl BlockWorker {
             return;
         };
         let status_writer = writer.split_at(data_len).unwrap();
-        let mut reader = match Reader::new(mem, head.clone()) {
+        let mut reader = match Reader::from_validated(mem, &chain) {
             Ok(r) => r,
             Err(e) => {
                 error!("invalid descriptor chain: {e:?}");
@@ -443,6 +449,14 @@ impl BlockWorker {
         if request_header.request_type == VIRTIO_BLK_T_IN
             && let Some(pool) = read_pool
         {
+            let buffers = chain
+                .descriptors()
+                .iter()
+                .filter(|descriptor| {
+                    descriptor.flags & crate::virtio::queue::VIRTQ_DESC_F_WRITE != 0
+                })
+                .map(|descriptor| (GuestAddress(descriptor.addr), descriptor.len))
+                .collect();
             self.process_read_completions(pool);
             if pool.pending == pool.workers.len() {
                 let completion = pool.completions.recv().unwrap();
@@ -621,6 +635,7 @@ mod zero_range_tests {
     use std::path::Path;
     use std::sync::{Arc, Mutex, RwLock};
 
+    use crate::virtio::RuntimeGuestMemory;
     use imago::{
         DynStorage, FormatAccess, Storage, StorageOpenOptions, file::File as ImagoFile, raw::Raw,
     };
@@ -631,7 +646,7 @@ mod zero_range_tests {
         VIRTIO_BLK_S_OK, VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_WRITE_ZEROES,
         VIRTIO_BLK_WRITE_ZEROES_FLAG_UNMAP,
     };
-    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+    use vm_memory::GuestAddress;
 
     use crate::legacy::{IrqChipDevice, KvmIoapic};
     use crate::virtio::block::device::{CacheType, DiskProperties};
@@ -691,8 +706,8 @@ mod zero_range_tests {
 
         let (disk, _) = open_raw(backing.as_path());
         assert_eq!(disk.nsectors(), length as u64 / 512);
-        let memory =
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x2000)]).expect("real guest memory");
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x2000)])
+            .expect("real guest memory");
         let queue = VirtQueue::new(GuestAddress(0), &memory, 8);
         queue.dtable[0].set(0x1000, 16, 1, 1);
         queue.dtable[1].set(0x1100, 16, 1, 2);
@@ -844,7 +859,6 @@ mod tests {
     use imago::{DynStorage, FormatAccess, Storage, StorageOpenOptions, file::File, raw::Raw};
     use std::sync::{Arc, RwLock};
     use tempfile::NamedTempFile;
-    use vm_memory::Bytes;
 
     fn test_disk(direct_io: bool) -> DiskProperties {
         let mut backing = NamedTempFile::new().unwrap();
@@ -896,7 +910,7 @@ mod tests {
             (true, 511, 0, VIRTIO_BLK_S_IOERR, 1),
         ] {
             let mem =
-                GuestMemoryMmap::from_ranges(&[(GuestAddress(0), data_len + 0x2000)]).unwrap();
+                RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), data_len + 0x2000)]).unwrap();
             let queue = VirtQueue::new(GuestAddress(0), &mem, 16);
             let head = create_descriptor_chain(
                 &mem,
@@ -964,7 +978,7 @@ mod tests {
     fn read_pool_wakes_dispatcher_and_drains_overlapping_reads_on_drop() {
         for direct_io in [false, true] {
             let disk = test_disk(direct_io);
-            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+            let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
             mem.write_slice(&[0xff; 513], GuestAddress(0x100)).unwrap();
             let mut pool = ReadPool::new(2, &disk);
             let completions = pool.completions.clone();
@@ -1030,7 +1044,7 @@ mod tests {
 
     #[test]
     fn read_completion_uses_snapshot_and_copies_data_before_status() {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
         let permit = ReadBufferPermit::try_acquire(4).unwrap();
         let chain = create_descriptor_chain(
             &mem,
@@ -1072,7 +1086,7 @@ mod tests {
 
     #[test]
     fn failed_read_completion_writes_status_after_data_region() {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
         let chain = create_descriptor_chain(
             &mem,
             GuestAddress(0),
@@ -1124,7 +1138,7 @@ mod tests {
             (VIRTIO_BLK_T_WRITE_ZEROES, 0, range.as_slice().to_vec()),
             (VIRTIO_BLK_T_DISCARD, 0, range.as_slice().to_vec()),
         ] {
-            let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+            let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
             mem.write_slice(&body, GuestAddress(0x100)).unwrap();
             let chain = create_descriptor_chain(
                 &mem,

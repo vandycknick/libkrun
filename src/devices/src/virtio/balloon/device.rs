@@ -2,8 +2,9 @@ use std::cmp;
 use std::io::Write;
 use std::mem::size_of;
 
+use crate::virtio::RuntimeGuestMemory;
 use utils::eventfd::EventFd;
-use vm_memory::{ByteValued, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+use vm_memory::{ByteValued, GuestAddress};
 
 use super::super::{
     ActivateError, ActivateResult, BalloonError, DeviceQueue, DeviceState, QueueConfig,
@@ -57,11 +58,23 @@ pub(super) struct FreeRange {
 impl FreeRange {
     /// Returns the range of `len` bytes at `guest_addr`, if it's within a single region of
     /// `mem`.
-    pub(super) fn new(mem: &GuestMemoryMmap, guest_addr: GuestAddress, len: usize) -> Option<Self> {
-        let slice = mem.get_slice(guest_addr, len).ok()?;
+    pub(super) fn new(
+        mem: &RuntimeGuestMemory,
+        guest_addr: GuestAddress,
+        len: usize,
+    ) -> Option<Self> {
+        use vm_memory::GuestMemoryBackend;
+        let host_addr = mem
+            .domain()
+            .with_external_mapping(|raw| {
+                raw.get_slice(guest_addr, len)
+                    .map(|slice| slice.ptr_guard_mut().as_ptr())
+            })
+            .ok()?
+            .ok()?;
         Some(Self {
             guest_addr,
-            host_addr: slice.ptr_guard_mut().as_ptr(),
+            host_addr,
             len,
         })
     }
@@ -73,7 +86,7 @@ impl FreeRange {
 
 /// Merges the ranges of a report that are adjacent in the same region of guest memory, so that
 /// each run of them is released with a single system call.
-pub(super) fn coalesce(mem: &GuestMemoryMmap, mut ranges: Vec<FreeRange>) -> Vec<FreeRange> {
+pub(super) fn coalesce(mem: &RuntimeGuestMemory, mut ranges: Vec<FreeRange>) -> Vec<FreeRange> {
     // Linux fills a report from the free lists of its page allocator, which aren't sorted by
     // address.
     ranges.sort_unstable_by_key(|range| range.guest_addr);
@@ -228,7 +241,7 @@ impl VirtioDevice for Balloon {
 
     fn activate(
         &mut self,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         interrupt: InterruptTransport,
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult {
@@ -303,7 +316,7 @@ mod tests {
     }
 
     fn activate(balloon: &mut Balloon, events: &[Arc<EventFd>]) {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 1 << 20)]).unwrap();
         let queues = events
             .iter()
             .zip(&defs::QUEUE_CONFIG)
@@ -382,7 +395,8 @@ mod tests {
 
     #[test]
     fn test_report_is_used_and_signaled() {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), (16 * MIB) as usize)]).unwrap();
+        let mem =
+            RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), (16 * MIB) as usize)]).unwrap();
         let mut dev = TestDevice::new(&mem);
         dev.report(&[(4 * MIB, 2 * MIB as u32)]);
         dev.notify();
@@ -396,7 +410,7 @@ mod tests {
     #[test]
     fn test_report_outside_guest_memory_is_still_used() {
         // A hole of 3 MiB between two regions.
-        let mem = GuestMemoryMmap::from_ranges(&[
+        let mem = RuntimeGuestMemory::from_ranges(&[
             (GuestAddress(0), MIB as usize),
             (GuestAddress(4 * MIB), MIB as usize),
         ])
@@ -416,7 +430,7 @@ mod tests {
         assert_eq!(dev.pending(&mem), 0);
     }
 
-    fn ranges(mem: &GuestMemoryMmap, ranges: &[(u64, usize)]) -> Vec<FreeRange> {
+    fn ranges(mem: &RuntimeGuestMemory, ranges: &[(u64, usize)]) -> Vec<FreeRange> {
         ranges
             .iter()
             .map(|&(addr, len)| FreeRange::new(mem, GuestAddress(addr), len).unwrap())
@@ -425,7 +439,7 @@ mod tests {
 
     fn assert_coalesced(reported: &[(u64, usize)], expected: &[(u64, usize)]) {
         // Two regions that are adjacent in guest memory.
-        let mem = GuestMemoryMmap::from_ranges(&[
+        let mem = RuntimeGuestMemory::from_ranges(&[
             (GuestAddress(0), MIB as usize),
             (GuestAddress(MIB), MIB as usize),
         ])
@@ -439,7 +453,7 @@ mod tests {
     #[test]
     fn test_release_discards_each_run_of_adjacent_ranges_once() {
         // Two regions that are adjacent in guest memory.
-        let mem = GuestMemoryMmap::from_ranges(&[
+        let mem = RuntimeGuestMemory::from_ranges(&[
             (GuestAddress(0), MIB as usize),
             (GuestAddress(MIB), MIB as usize),
         ])

@@ -9,11 +9,12 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::virtio::RuntimeGuestMemory;
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
 use virtio_bindings::{virtio_config::VIRTIO_F_VERSION_1, virtio_ring::VIRTIO_RING_F_EVENT_IDX};
-use vm_memory::{ByteValued, GuestMemoryMmap, GuestRegionMmap};
+use vm_memory::{ByteValued, GuestRegionMmap};
 
 use super::super::{
     ActivateError, ActivateResult, DeviceQueue, DeviceShm, DeviceState, FsError, Queue,
@@ -66,7 +67,7 @@ unsafe impl ByteValued for VirtioFsConfig {}
 
 struct FsSyncRuntime {
     active: AtomicBool,
-    mem: GuestMemoryMmap,
+    mem: RuntimeGuestMemory,
     server: Arc<FsServer>,
     allow_idmap: bool,
     shm_region: Option<DeviceShm>,
@@ -430,7 +431,7 @@ impl VirtioDevice for Fs {
 
     fn activate(
         &mut self,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         interrupt: InterruptTransport,
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult {

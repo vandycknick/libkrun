@@ -1,4 +1,4 @@
-use vm_memory::GuestMemoryMmap;
+use crate::virtio::RuntimeGuestMemory;
 
 use super::device::{FreeRange, coalesce};
 
@@ -17,7 +17,7 @@ impl FreePageReclaim {
     /// false: the report can be used right away.
     pub(super) fn release(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &RuntimeGuestMemory,
         head: u16,
         ranges: Vec<FreeRange>,
     ) -> bool {
@@ -31,7 +31,7 @@ impl FreePageReclaim {
     /// The tests use it to count the calls.
     pub(super) fn release_with(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &RuntimeGuestMemory,
         _head: u16,
         ranges: Vec<FreeRange>,
         mut discard: impl FnMut(&FreeRange),
@@ -45,7 +45,7 @@ impl FreePageReclaim {
 
 #[cfg(test)]
 mod tests {
-    use vm_memory::{Bytes, GuestAddress};
+    use vm_memory::GuestAddress;
 
     use super::super::test_util::TestDevice;
     use super::*;
@@ -56,7 +56,7 @@ mod tests {
 
     #[test]
     fn test_released_ranges_read_as_zeroes() {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), PAGES * PAGE)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), PAGES * PAGE)]).unwrap();
         mem.write_slice(&vec![0xff; PAGES * PAGE], GuestAddress(0))
             .unwrap();
 
@@ -85,7 +85,7 @@ mod tests {
     fn test_process_frq_releases_only_reported_ranges_within_guest_memory() {
         const MIB: usize = 1 << 20;
         // A hole of 3 MiB between two regions.
-        let mem = GuestMemoryMmap::from_ranges(&[
+        let mem = RuntimeGuestMemory::from_ranges(&[
             (GuestAddress(0), MIB),
             (GuestAddress(4 * MIB as u64), MIB),
         ])

@@ -6,7 +6,7 @@ use std::sync::mpsc::{self, Sender};
 use std::thread;
 use std::time::Instant;
 
-use vm_memory::{Bytes, GuestAddress};
+use vm_memory::GuestAddress;
 
 use super::super::fuse::{ForgetIn, InHeader, Opcode, OutHeader, ROOT_ID};
 use super::super::virtual_entry::{VirtualEntry, VirtualEntryContent};
@@ -16,7 +16,7 @@ use crate::virtio::{MmioTransport, VIRTIO_MMIO_INT_VRING, device_status};
 use crate::{Bus, BusDevice};
 
 struct TestDevice<'a> {
-    mem: &'a GuestMemoryMmap,
+    mem: &'a RuntimeGuestMemory,
     fs: Arc<Mutex<Fs>>,
     transport: Arc<Mutex<MmioTransport>>,
     bus: Bus,
@@ -24,7 +24,7 @@ struct TestDevice<'a> {
 }
 
 impl<'a> TestDevice<'a> {
-    fn new(mem: &'a GuestMemoryMmap, cpus: u32, sync: bool, event_idx: bool) -> Self {
+    fn new(mem: &'a RuntimeGuestMemory, cpus: u32, sync: bool, event_idx: bool) -> Self {
         let mut fs = new_fs(cpus);
         fs.add_virtual_entry(VirtualDirEntry {
             name: CString::new("one-shot").unwrap(),
@@ -238,7 +238,7 @@ impl BusDevice for ObservedTransport {
 
 #[test]
 fn blocked_sync_queue_does_not_serialize_other_queues() {
-    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+    let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
     let mut device = TestDevice::new(&mem, 2, true, true);
     let (first_expected, first_unique) = device.publish(2, Opcode::Lookup, b"missing\0", 0);
     let (second_expected, second_unique) = device.publish(3, Opcode::Lookup, b"missing\0", 0);
@@ -284,7 +284,7 @@ fn blocked_sync_queue_does_not_serialize_other_queues() {
 
 #[test]
 fn concurrent_kicks_on_one_queue_complete_each_descriptor_once() {
-    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+    let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
     let mut device = TestDevice::new(&mem, 1, true, true);
     for _ in 0..8 {
         let (expected, unique) = device.publish(2, Opcode::Lookup, b"missing\0", 0);
@@ -309,7 +309,7 @@ fn concurrent_kicks_on_one_queue_complete_each_descriptor_once() {
 
 #[test]
 fn reset_drains_queue_execution_and_invalidates_selected_handlers() {
-    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+    let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
     let mut device = TestDevice::new(&mem, 2, true, true);
     device.publish(2, Opcode::Lookup, b"missing\0", 0);
     let stale = device
@@ -381,7 +381,7 @@ fn config_and_queue_layout_match_guest_abi() {
 #[test]
 fn sync_queues_complete_inline_without_interrupts() {
     for event_idx in [false, true] {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
         let mut device = TestDevice::new(&mem, 4, true, event_idx);
         for index in 2..6 {
             assert!(device.transport.lock().unwrap().queue_is_sync(index));
@@ -412,7 +412,7 @@ fn sync_queues_complete_inline_without_interrupts() {
 
 #[test]
 fn legacy_guest_uses_worker_and_ignores_fuse_padding() {
-    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+    let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
     let mut device = TestDevice::new(&mem, 4, false, false);
     assert!(device.fs.lock().unwrap().sync_queues.is_empty());
     assert!(device.fs.lock().unwrap().sync_queue(2).is_none());
@@ -440,7 +440,7 @@ fn legacy_guest_uses_worker_and_ignores_fuse_padding() {
 #[test]
 fn synchronous_and_worker_requests_share_filesystem_state() {
     for sync_first in [false, true] {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
         let mut device = TestDevice::new(&mem, 2, true, true);
         let indices = if sync_first { [2, 1] } else { [1, 2] };
         for (position, index) in indices.into_iter().enumerate() {
@@ -458,7 +458,7 @@ fn synchronous_and_worker_requests_share_filesystem_state() {
 
 #[test]
 fn reset_can_renegotiate_without_sync_queues() {
-    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+    let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
     let mut device = TestDevice::new(&mem, 2, true, true);
     let (expected, unique) = device.publish(2, Opcode::Lookup, b"missing\0", 0);
     device.notify(2);
@@ -482,7 +482,7 @@ fn reset_can_renegotiate_without_sync_queues() {
 
 #[test]
 fn reset_before_activation_clears_sync_negotiation() {
-    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+    let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
     let fs = Arc::new(Mutex::new(new_fs(2)));
     let mut transport = MmioTransport::new(mem, DummyIrqChip::new().into(), fs.clone()).unwrap();
     transport.write(0, 0x70, &device_status::ACKNOWLEDGE.to_le_bytes());

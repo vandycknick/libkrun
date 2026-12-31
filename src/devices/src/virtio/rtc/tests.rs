@@ -8,9 +8,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::virtio::RuntimeGuestMemory;
 use polly::event_manager::EventManager;
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
-use vm_memory::{ByteValued, Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{ByteValued, GuestAddress};
 
 use super::device::{AVAIL_FEATURES, Rtc};
 use super::protocol::*;
@@ -28,8 +29,8 @@ const RESP_OFFSET: u64 = 0x100;
 const FILL: u8 = 0xaa;
 const HOUR_NS: u64 = 3_600_000_000_000;
 
-fn guest_memory() -> GuestMemoryMmap {
-    GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap()
+fn guest_memory() -> RuntimeGuestMemory {
+    RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap()
 }
 
 fn head(msg_type: u16) -> VirtioRtcReqHead {
@@ -55,7 +56,7 @@ impl InterruptHandler for Interrupts {
 /// Makes a request available in the request queue, with a device-writable
 /// response buffer of `resp_cap` bytes that is filled with `FILL`.
 fn submit_request(
-    mem: &GuestMemoryMmap,
+    mem: &RuntimeGuestMemory,
     queue: &VirtQueue,
     slot: u64,
     request: &[u8],
@@ -73,7 +74,7 @@ fn submit_request(
 }
 
 /// Makes an empty, device-writable buffer available in the alarm queue.
-fn post_alarm_buffer(mem: &GuestMemoryMmap, queue: &VirtQueue, buffer: u64, len: u32) {
+fn post_alarm_buffer(mem: &RuntimeGuestMemory, queue: &VirtQueue, buffer: u64, len: u32) {
     let addr = ALARM_BUFFERS + buffer * 0x40;
     mem.write_slice(&[FILL; 0x40], GuestAddress(addr)).unwrap();
     queue.dtable[buffer as usize].set(addr, len, VIRTQ_DESC_F_WRITE, 0);
@@ -113,7 +114,7 @@ impl Reply {
 
 /// The device with its two queues, activated.
 struct Harness<'a> {
-    mem: &'a GuestMemoryMmap,
+    mem: &'a RuntimeGuestMemory,
     rtc: Rtc,
     requestq: VirtQueue<'a>,
     alarmq: VirtQueue<'a>,
@@ -124,7 +125,7 @@ struct Harness<'a> {
 
 impl<'a> Harness<'a> {
     /// Activates the device with the given negotiated features.
-    fn new(mem: &'a GuestMemoryMmap, features: u64) -> Self {
+    fn new(mem: &'a RuntimeGuestMemory, features: u64) -> Self {
         let requestq = VirtQueue::new(GuestAddress(REQUESTQ_START), mem, QUEUE_SIZE);
         let alarmq = VirtQueue::new(GuestAddress(ALARMQ_START), mem, QUEUE_SIZE);
         let mut queues = vec![device_queue(&requestq), device_queue(&alarmq)];

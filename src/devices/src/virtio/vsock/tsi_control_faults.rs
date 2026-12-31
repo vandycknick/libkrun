@@ -318,7 +318,8 @@ pub(super) fn ack(cid: u64, peer_port: u32, words: [u32; 5], pkt: &mut VsockPack
 
 #[cfg(test)]
 mod tests {
-    use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryMmap};
+    use crate::virtio::RuntimeGuestMemory;
+    use vm_memory::{Address, GuestAddress};
 
     use super::*;
     use crate::virtio::queue::{Descriptor, DescriptorChain, VIRTQ_DESC_F_WRITE};
@@ -336,7 +337,7 @@ mod tests {
         }
     }
 
-    fn rx_packet(mem: &GuestMemoryMmap, data_len: usize) -> VsockPacket {
+    fn rx_packet(mem: &RuntimeGuestMemory, data_len: usize) -> VsockPacket {
         mem.write_obj(
             Descriptor {
                 addr: BUFFER.raw_value(),
@@ -351,8 +352,8 @@ mod tests {
         VsockPacket::from_rx_virtq_head(&chain).unwrap()
     }
 
-    fn mem() -> GuestMemoryMmap {
-        GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x100000)]).unwrap()
+    fn mem() -> RuntimeGuestMemory {
+        RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x100000)]).unwrap()
     }
 
     #[test]

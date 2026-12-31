@@ -6,11 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-#[cfg(not(windows))]
-use vm_memory::GuestMemoryRegion;
-#[cfg(windows)]
-use vm_memory::bitmap::Bitmap;
-use vm_memory::{GuestMemoryBackend, GuestMemoryError, GuestMemoryMmap};
+use crate::virtio::RuntimeGuestMemory;
+use vm_memory::GuestMemoryError;
 
 use crate::virtio::console::console_control::ConsoleControl;
 use crate::virtio::console::port_io::PortInput;
@@ -18,7 +15,7 @@ use crate::virtio::{DescriptorChain, InterruptTransport, Queue};
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn process_rx(
-    mem: GuestMemoryMmap,
+    mem: RuntimeGuestMemory,
     mut queue: Queue,
     interrupt: InterruptTransport,
     input: Arc<Mutex<Box<dyn PortInput + Send>>>,
@@ -83,7 +80,7 @@ pub(crate) fn process_rx(
 
 fn pop_head_blocking<'mem>(
     queue: &mut Queue,
-    mem: &'mem GuestMemoryMmap,
+    mem: &'mem RuntimeGuestMemory,
     interrupt: &InterruptTransport,
     stop: &AtomicBool,
 ) -> Option<DescriptorChain<'mem>> {
@@ -108,13 +105,9 @@ fn read_to_desc(
     input: &mut (dyn PortInput + Send),
     eof: &mut bool,
 ) -> Result<usize, GuestMemoryError> {
-    // TODO: Switch to using `get_slices()` with the next vm-memory
-    //       bump.
-    #[allow(deprecated)]
     desc.mem
-        .try_access(desc.len as usize, desc.addr, |_, len, addr, region| {
-            let mut target = region.get_slice(addr, len).unwrap();
-            match input.read_volatile(&mut target) {
+        .try_write_access(desc.len as usize, desc.addr, |_, _, _, target| {
+            match input.read_volatile(target) {
                 Ok(n) => {
                     if n == 0 {
                         *eof = true
@@ -148,16 +141,6 @@ fn read_to_desc(
         return Ok(0);
     }
 
-    let mut copied = 0;
-    for slice in desc.mem.get_slices(desc.addr, desc.len as usize) {
-        let slice = slice?;
-        let count = (bytes_read - copied).min(slice.len());
-        let guard = slice.ptr_guard_mut();
-        unsafe {
-            std::ptr::copy_nonoverlapping(host_buf[copied..].as_ptr(), guard.as_ptr(), count);
-        }
-        slice.bitmap().mark_dirty(0, count);
-        copied += count;
-    }
-    Ok(copied)
+    desc.mem.write_slice(&host_buf[..bytes_read], desc.addr)?;
+    Ok(bytes_read)
 }

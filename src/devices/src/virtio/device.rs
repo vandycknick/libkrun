@@ -12,9 +12,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use super::{ActivateResult, Queue, device_status};
 use crate::BusWriteAction;
 use crate::virtio::AsAny;
+use crate::virtio::RuntimeGuestMemory;
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
 use virtio_bindings::virtio_ring::VIRTIO_RING_F_EVENT_IDX;
-use vm_memory::{GuestMemoryMmap, GuestMemoryRegion, GuestRegionMmap};
+use vm_memory::{GuestMemoryRegion, GuestRegionMmap};
 
 /// Configuration for a single virtqueue.
 /// This is used by devices to declare their queue requirements,
@@ -106,7 +107,7 @@ pub(crate) struct VirtioTransportState {
     pub(crate) queue_select: u32,
     pub(crate) device_status: u32,
     pub(crate) config_generation: u32,
-    mem: GuestMemoryMmap,
+    mem: RuntimeGuestMemory,
     pub(crate) queues: Option<Vec<Queue>>,
     queue_evts: Vec<Arc<EventFd>>,
     pub(crate) queue_config: Vec<QueueConfig>,
@@ -115,7 +116,7 @@ pub(crate) struct VirtioTransportState {
 
 impl VirtioTransportState {
     pub(crate) fn new(
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         device: Arc<Mutex<dyn VirtioDevice>>,
     ) -> io::Result<Self> {
         let queue_config = device
@@ -310,7 +311,7 @@ impl VirtioTransportState {
 /// and memory attached to it.
 pub enum DeviceState {
     Inactive,
-    Activated(GuestMemoryMmap, InterruptTransport),
+    Activated(RuntimeGuestMemory, InterruptTransport),
 }
 
 impl DeviceState {
@@ -454,7 +455,7 @@ pub trait VirtioDevice: AsAny + Send {
     /// Ownership of the queues is transferred to the device.
     fn activate(
         &mut self,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         interrupt: InterruptTransport,
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult;

@@ -18,6 +18,7 @@ use super::protocol::{
 };
 #[cfg(target_os = "linux")]
 use crate::virtio::CrossDomainChannel;
+use crate::virtio::RuntimeGuestMemory;
 #[cfg(target_os = "macos")]
 use crossbeam_channel::{Sender, unbounded};
 use krun_display::{DisplayBackend, DisplayContext, Rect, ResourceFormat};
@@ -34,7 +35,7 @@ use rutabaga_gfx::{
 };
 #[cfg(target_os = "macos")]
 use utils::worker_message::WorkerMessage;
-use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+use vm_memory::GuestAddress;
 
 use super::{GpuError, Result};
 use crate::display::{DisplayInfo, edid_bytes, query_displays};
@@ -206,24 +207,29 @@ impl VirtioFsLookup for ExportTableLookup {
 
 fn sglist_to_rutabaga_iovecs(
     vecs: &[(GuestAddress, usize)],
-    mem: &GuestMemoryMmap,
+    mem: &RuntimeGuestMemory,
 ) -> Result<Vec<RutabagaIovec>> {
-    if vecs
-        .iter()
-        .any(|&(addr, len)| mem.get_slice(addr, len).is_err())
-    {
-        return Err(GpuError::GuestMemory);
-    }
+    use vm_memory::GuestMemoryBackend;
+    mem.domain()
+        .with_external_mapping(|mem| {
+            if vecs
+                .iter()
+                .any(|&(addr, len)| mem.get_slice(addr, len).is_err())
+            {
+                return Err(GpuError::GuestMemory);
+            }
 
-    let mut rutabaga_iovecs: Vec<RutabagaIovec> = Vec::new();
-    for &(addr, len) in vecs {
-        let slice = mem.get_slice(addr, len).unwrap();
-        rutabaga_iovecs.push(RutabagaIovec {
-            base: slice.ptr_guard_mut().as_ptr() as *mut c_void,
-            len,
-        });
-    }
-    Ok(rutabaga_iovecs)
+            let mut rutabaga_iovecs: Vec<RutabagaIovec> = Vec::new();
+            for &(addr, len) in vecs {
+                let slice = mem.get_slice(addr, len).unwrap();
+                rutabaga_iovecs.push(RutabagaIovec {
+                    base: slice.ptr_guard_mut().as_ptr() as *mut c_void,
+                    len,
+                });
+            }
+            Ok(rutabaga_iovecs)
+        })
+        .map_err(|_| GpuError::GuestMemory)?
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -322,7 +328,7 @@ pub struct VirtioGpu<B> {
 
 impl<B: DisplayContext> VirtioGpu<B> {
     fn create_fence_handler(
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         queue_ctl: Arc<Mutex<VirtQueue>>,
         fence_state: Arc<Mutex<FenceState>>,
         interrupt: InterruptTransport,
@@ -378,7 +384,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
     }
 
     pub fn create_rutabaga(
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         queue_ctl: Arc<Mutex<VirtQueue>>,
         interrupt: InterruptTransport,
         fence_state: Arc<Mutex<FenceState>>,
@@ -418,7 +424,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
     }
 
     pub fn create_fallback_rutabaga(
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         queue_ctl: Arc<Mutex<VirtQueue>>,
         interrupt: InterruptTransport,
         fence_state: Arc<Mutex<FenceState>>,
@@ -434,7 +440,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
 
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         queue_ctl: Arc<Mutex<VirtQueue>>,
         interrupt: InterruptTransport,
         config: GpuBackendConfig,
@@ -742,7 +748,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
     pub fn attach_backing(
         &mut self,
         resource_id: u32,
-        mem: &GuestMemoryMmap,
+        mem: &RuntimeGuestMemory,
         vecs: Vec<(GuestAddress, usize)>,
     ) -> VirtioGpuResult {
         let rutabaga_iovecs = sglist_to_rutabaga_iovecs(&vecs[..], mem).map_err(|_| ErrUnspec)?;
@@ -879,7 +885,7 @@ impl<B: DisplayContext> VirtioGpu<B> {
         resource_id: u32,
         resource_create_blob: ResourceCreateBlob,
         vecs: Vec<(GuestAddress, usize)>,
-        mem: &GuestMemoryMmap,
+        mem: &RuntimeGuestMemory,
     ) -> VirtioGpuResult {
         let mut rutabaga_iovecs = None;
 
@@ -1120,7 +1126,8 @@ mod test {
         };
         use std::thread;
         use utils::worker_message::WorkerMessage;
-        use vm_memory::{GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+        use vm_memory::GuestAddress;
+        use vm_memory::{GuestMemoryBackend, GuestMemoryMmap};
 
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
         let offset = page_size as u64;

@@ -824,7 +824,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use vm_memory::{ByteValued, Bytes, GuestAddress, GuestMemoryMmap};
+    use crate::virtio::RuntimeGuestMemory;
+    use vm_memory::{ByteValued, GuestAddress};
 
     use crate::virtio::bindings;
     use crate::virtio::descriptor_utils::{
@@ -927,7 +928,7 @@ mod tests {
         ));
         let request_len = size_of::<InHeader>() + size_of::<OpenIn>();
         let response_address = GuestAddress(REQUEST_ADDRESS.0 + request_len as u64);
-        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_000)]).unwrap();
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x10_000)]).unwrap();
         let header = InHeader {
             len: request_len as u32,
             opcode: if directory {
@@ -1026,7 +1027,7 @@ mod tests {
     ) -> ServerReply {
         let request_len = size_of::<InHeader>() + size_of::<IoctlIn>();
         let response_address = GuestAddress(REQUEST_ADDRESS.0 + request_len as u64);
-        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20_000)]).unwrap();
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x20_000)]).unwrap();
         let header = InHeader {
             len: request_len as u32,
             opcode: Opcode::Ioctl as u32,
@@ -1346,7 +1347,7 @@ mod tests {
             None,
         ));
         let request_len = size_of::<InHeader>();
-        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_000)]).unwrap();
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x10_000)]).unwrap();
         let header = InHeader {
             len: request_len as u32,
             opcode: Opcode::Destroy as u32,

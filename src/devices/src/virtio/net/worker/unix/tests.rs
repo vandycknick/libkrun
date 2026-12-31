@@ -3,8 +3,9 @@ use std::os::fd::RawFd;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use crate::virtio::RuntimeGuestMemory;
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::GuestAddress;
 
 use super::*;
 use crate::virtio::device::{InterruptHandler, InterruptType};
@@ -87,7 +88,7 @@ struct TestWorker<'a> {
 }
 
 impl<'a> TestWorker<'a> {
-    fn new(mem: &'a GuestMemoryMmap, event_idx: bool) -> Self {
+    fn new(mem: &'a RuntimeGuestMemory, event_idx: bool) -> Self {
         Self::with_frames(
             mem,
             event_idx,
@@ -95,7 +96,7 @@ impl<'a> TestWorker<'a> {
         )
     }
 
-    fn with_frames(mem: &'a GuestMemoryMmap, event_idx: bool, frames: [Vec<u8>; 2]) -> Self {
+    fn with_frames(mem: &'a RuntimeGuestMemory, event_idx: bool, frames: [Vec<u8>; 2]) -> Self {
         let tx = VirtQueue::new(GuestAddress(0), mem, 8);
         let mut queue = tx.create_queue();
         queue.set_event_idx(event_idx);
@@ -147,7 +148,7 @@ impl<'a> TestWorker<'a> {
 #[test]
 fn partial_write_yields_and_resumes_in_order() {
     for event_idx in [false, true] {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
         let mut t = TestWorker::new(&mem, event_idx);
         t.backend
             .lock()
@@ -189,7 +190,7 @@ fn guest_kick_yields_while_a_partial_write_remains_blocked() {
         Err(WriteError::NothingWritten),
         Err(WriteError::PartialWrite),
     ] {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
         let mut t = TestWorker::new(&mem, true);
         t.defer_first_frame();
         t.backend.lock().unwrap().finishes.push_back(result);
@@ -203,7 +204,7 @@ fn guest_kick_yields_while_a_partial_write_remains_blocked() {
 
 #[test]
 fn nothing_written_keeps_the_descriptor_available() {
-    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
+    let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
     let mut t = TestWorker::new(&mem, true);
     t.backend
         .lock()
@@ -220,7 +221,7 @@ fn nothing_written_keeps_the_descriptor_available() {
 #[test]
 fn write_error_without_pending_frame_keeps_processing_queued_entries() {
     for event_idx in [false, true] {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
         let mut t = TestWorker::new(&mem, event_idx);
         t.backend
             .lock()
@@ -248,7 +249,7 @@ fn partial_write_errors_do_not_spin_or_arm_a_retry() {
         WriteError::ProcessNotRunning,
         WriteError::Internal(nix::Error::EIO),
     ] {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
         let mut t = TestWorker::new(&mem, true);
         t.defer_first_frame();
         t.backend.lock().unwrap().finishes.push_back(Err(error));
@@ -267,7 +268,7 @@ fn unixstream_partial_write_preserves_frame_boundaries() {
 
     use nix::sys::socket::{setsockopt, sockopt};
 
-    let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
+    let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x30000)]).unwrap();
     let mut t = TestWorker::with_frames(
         &mem,
         true,

@@ -3,9 +3,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::virtio::RuntimeGuestMemory;
 use utils::epoll::{EpollEvent, EventSet};
 use utils::eventfd::{EFD_NONBLOCK, EventFd};
-use vm_memory::{GuestAddress, GuestMemoryMmap};
+use vm_memory::GuestAddress;
 
 use super::defs::NUM_QUEUES;
 use super::device::{Balloon, FRQ_INDEX};
@@ -35,11 +36,11 @@ pub(super) struct TestDevice<'a> {
 
 impl<'a> TestDevice<'a> {
     /// Attaches and activates a balloon whose free page reporting queue is at the start of `mem`.
-    pub(super) fn new(mem: &'a GuestMemoryMmap) -> Self {
+    pub(super) fn new(mem: &'a RuntimeGuestMemory) -> Self {
         Self::with_balloon(mem, Balloon::new().unwrap())
     }
 
-    pub(super) fn with_balloon(mem: &'a GuestMemoryMmap, mut balloon: Balloon) -> Self {
+    pub(super) fn with_balloon(mem: &'a RuntimeGuestMemory, mut balloon: Balloon) -> Self {
         let frq = VirtQueue::new(GuestAddress(0), mem, 16);
         let queues = (0..NUM_QUEUES)
             .map(|i| {
@@ -89,7 +90,7 @@ impl<'a> TestDevice<'a> {
     }
 
     /// The number of reports that the guest made available and the device didn't take yet.
-    pub(super) fn pending(&self, mem: &GuestMemoryMmap) -> u16 {
+    pub(super) fn pending(&self, mem: &RuntimeGuestMemory) -> u16 {
         self.balloon.queues.as_ref().unwrap()[FRQ_INDEX]
             .queue
             .len(mem)

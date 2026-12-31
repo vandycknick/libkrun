@@ -76,8 +76,9 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::{Arc, Mutex, RwLock};
 
+    use crate::virtio::RuntimeGuestMemory;
     use crossbeam_channel::unbounded;
-    use vm_memory::{GuestAddress, GuestMemoryMmap};
+    use vm_memory::GuestAddress;
 
     use super::*;
     use crate::virtio::Queue;
@@ -91,7 +92,7 @@ mod tests {
         let (_sender, receiver) = unbounded();
         let mut reaper = ReaperThread::new(receiver, proxies.clone());
         let id = (2345u64 << 32) | 1234;
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x3000)]).unwrap();
         let queue = Arc::new(Mutex::new(Queue::new(256)));
         let rxq = Arc::new(Mutex::new(MuxerRxQ::new()));
         let insert = || {

@@ -2,9 +2,10 @@ use std::io::Write;
 use std::mem::size_of;
 use std::sync::Arc;
 
+use crate::virtio::RuntimeGuestMemory;
 #[cfg(target_os = "macos")]
 use crossbeam_channel::Sender;
-use vm_memory::{ByteValued, GuestMemoryMmap, GuestRegionMmap};
+use vm_memory::{ByteValued, GuestRegionMmap};
 
 use super::super::{
     ActivateError, ActivateResult, DeviceQueue, DeviceShm, DeviceState, QueueConfig, VirtioDevice,
@@ -210,7 +211,7 @@ impl<F: DisplayBackend + 'static> VirtioDevice for Gpu<F> {
 
     fn activate(
         &mut self,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         interrupt: InterruptTransport,
         queues: Vec<DeviceQueue>,
     ) -> ActivateResult {

@@ -21,10 +21,10 @@ use super::send_queue::{EnqueueError, SendQueue};
 #[cfg(windows)]
 use super::tsi_sockopt::GuestOnlyOptions;
 
+use crate::virtio::RuntimeGuestMemory;
 use utils::epoll::EventSet;
 #[cfg(windows)]
 use utils::epoll::{Epoll, EpollEvent};
-use vm_memory::GuestMemoryMmap;
 
 #[cfg(unix)]
 mod unix;
@@ -54,7 +54,7 @@ pub struct TsiStreamProxy {
     pub(crate) accept_request_id: u64,
     pub(crate) fd: OwnedFd,
     pub status: ProxyStatus,
-    pub(crate) mem: GuestMemoryMmap,
+    pub(crate) mem: RuntimeGuestMemory,
     pub(crate) queue: Arc<Mutex<VirtQueue>>,
     pub(crate) rxq: Arc<Mutex<MuxerRxQ>>,
     pub(crate) rx_cnt: Wrapping<u32>,
@@ -91,7 +91,7 @@ impl TsiStreamProxy {
         local_port: u32,
         peer_port: u32,
         control_port: u32,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         queue: Arc<Mutex<VirtQueue>>,
         rxq: Arc<Mutex<MuxerRxQ>>,
     ) -> Result<Self, ProxyError> {
@@ -143,7 +143,7 @@ impl TsiStreamProxy {
         local_port: u32,
         peer_port: u32,
         fd: OwnedFd,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         queue: Arc<Mutex<VirtQueue>>,
         rxq: Arc<Mutex<MuxerRxQ>>,
     ) -> Self {
@@ -810,7 +810,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use nix::sys::socket::{setsockopt, sockopt};
-    use vm_memory::{Bytes, GuestAddress};
+    use vm_memory::GuestAddress;
 
     use super::*;
     use crate::virtio::descriptor_utils::{DescriptorType, create_descriptor_chain};
@@ -841,7 +841,7 @@ mod tests {
             620,
             1024,
             sender.into(),
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap(),
+            RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap(),
             queue,
             Arc::new(Mutex::new(MuxerRxQ::new())),
         );
@@ -849,7 +849,7 @@ mod tests {
         (proxy, reader)
     }
 
-    fn post_buffer(mem: &GuestMemoryMmap, slot: u16, index: u16, addr: u64, len: u32) {
+    fn post_buffer(mem: &RuntimeGuestMemory, slot: u16, index: u16, addr: u64, len: u32) {
         mem.write_obj(
             Descriptor {
                 addr,
@@ -866,7 +866,7 @@ mod tests {
             .unwrap();
     }
 
-    fn post_unwritable_chain(mem: &GuestMemoryMmap, slot: u16) {
+    fn post_unwritable_chain(mem: &RuntimeGuestMemory, slot: u16) {
         mem.write_obj(
             Descriptor {
                 addr: 0x4000,
@@ -893,7 +893,7 @@ mod tests {
             .unwrap();
     }
 
-    fn used_ring(mem: &GuestMemoryMmap, slot: usize) -> (u32, u32) {
+    fn used_ring(mem: &RuntimeGuestMemory, slot: usize) -> (u32, u32) {
         let base = 0x3004 + 8 * slot as u64;
         (
             mem.read_obj::<u32>(GuestAddress(base)).unwrap(),
@@ -901,11 +901,11 @@ mod tests {
         )
     }
 
-    fn used_idx(mem: &GuestMemoryMmap) -> u16 {
+    fn used_idx(mem: &RuntimeGuestMemory) -> u16 {
         mem.read_obj::<u16>(GuestAddress(0x3002)).unwrap()
     }
 
-    fn credit_packet(mem: &GuestMemoryMmap) -> VsockPacket {
+    fn credit_packet(mem: &RuntimeGuestMemory) -> VsockPacket {
         let mut header = [0u8; VSOCK_PKT_HDR_SIZE];
         header[36..40].copy_from_slice(&65536u32.to_le_bytes());
         let addr = GuestAddress(0x5000);
@@ -1089,7 +1089,7 @@ mod tests {
             620,
             1024,
             sender.into(),
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap(),
+            RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap(),
             queue,
             rxq.clone(),
         );

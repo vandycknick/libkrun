@@ -31,14 +31,14 @@ use super::super::proxy::{ProxyError, ProxyRemoval, ProxyStatus, ProxyUpdate, Re
 use super::super::tsi_wire::{DGRAM_HEADER_LEN, DGRAM_MAX_SIZE, DatagramInfo, encode_header};
 #[cfg(target_os = "macos")]
 use super::icmp_macos::IcmpSocket;
+use crate::virtio::RuntimeGuestMemory;
 use utils::epoll::EventSet;
-use vm_memory::GuestMemoryMmap;
 
 pub(crate) fn create(
     id: u64,
     cid: u64,
     req: TsiProxyCreate,
-    mem: GuestMemoryMmap,
+    mem: RuntimeGuestMemory,
     queue: Arc<Mutex<super::super::super::Queue>>,
     rxq: Arc<Mutex<super::super::muxer_rxq::MuxerRxQ>>,
 ) -> Result<super::TsiDgramProxy, ProxyError> {
@@ -739,7 +739,8 @@ pub(crate) fn process_event(proxy: &mut super::TsiDgramProxy, evset: EventSet) -
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+    use crate::virtio::RuntimeGuestMemory;
+    use vm_memory::GuestAddress;
 
     use super::super::PendingDgram;
     use super::super::TsiDgramProxy;
@@ -751,8 +752,8 @@ mod tests {
     use crate::virtio::vsock::packet::VSOCK_PKT_HDR_SIZE;
     use crate::virtio::vsock::proxy::Proxy;
 
-    fn test_mem() -> GuestMemoryMmap {
-        GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap()
+    fn test_mem() -> RuntimeGuestMemory {
+        RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap()
     }
 
     fn rx_queue() -> Arc<Mutex<Queue>> {
@@ -765,7 +766,7 @@ mod tests {
         Arc::new(Mutex::new(queue))
     }
 
-    fn post_buffer(mem: &GuestMemoryMmap, slot: u16, index: u16, addr: u64, len: u32) {
+    fn post_buffer(mem: &RuntimeGuestMemory, slot: u16, index: u16, addr: u64, len: u32) {
         mem.write_obj(
             Descriptor {
                 addr,
@@ -782,7 +783,7 @@ mod tests {
             .unwrap();
     }
 
-    fn used_ring(mem: &GuestMemoryMmap, slot: usize) -> (u32, u32) {
+    fn used_ring(mem: &RuntimeGuestMemory, slot: usize) -> (u32, u32) {
         let base = 0x3004 + 8 * slot as u64;
         (
             mem.read_obj::<u32>(GuestAddress(base)).unwrap(),
@@ -790,11 +791,11 @@ mod tests {
         )
     }
 
-    fn used_idx(mem: &GuestMemoryMmap) -> u16 {
+    fn used_idx(mem: &RuntimeGuestMemory) -> u16 {
         mem.read_obj::<u16>(GuestAddress(0x3002)).unwrap()
     }
 
-    fn dgram_proxy(mem: &GuestMemoryMmap, queue: Arc<Mutex<Queue>>) -> TsiDgramProxy {
+    fn dgram_proxy(mem: &RuntimeGuestMemory, queue: Arc<Mutex<Queue>>) -> TsiDgramProxy {
         TsiDgramProxy::new(
             (5000u64 << 32) | 620,
             3,
@@ -811,7 +812,7 @@ mod tests {
         .unwrap()
     }
 
-    fn credit_packet(mem: &GuestMemoryMmap) -> VsockPacket {
+    fn credit_packet(mem: &RuntimeGuestMemory) -> VsockPacket {
         let mut header = [0u8; VSOCK_PKT_HDR_SIZE];
         header[36..40].copy_from_slice(&65536u32.to_le_bytes());
         let addr = GuestAddress(0x5000);
@@ -827,7 +828,7 @@ mod tests {
         VsockPacket::from_tx_virtq_head(&chain).unwrap()
     }
 
-    fn flags_at(mem: &GuestMemoryMmap, addr: u64) -> u32 {
+    fn flags_at(mem: &RuntimeGuestMemory, addr: u64) -> u32 {
         // VSOCK packet header flags field offset.
         mem.read_obj::<u32>(GuestAddress(addr + 32)).unwrap()
     }

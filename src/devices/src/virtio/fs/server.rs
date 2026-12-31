@@ -1688,7 +1688,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::AtomicI32;
 
-    use vm_memory::{ByteValued, Bytes, GuestAddress, GuestMemoryMmap};
+    use crate::virtio::RuntimeGuestMemory;
+    use vm_memory::{ByteValued, GuestAddress};
 
     use crate::virtio::descriptor_utils::{
         DescriptorType, Reader, Writer, create_descriptor_chain,
@@ -1744,10 +1745,10 @@ mod tests {
         unique: u64,
         declared_out_size: u32,
         writer_capacity: usize,
-    ) -> (GuestMemoryMmap, GuestAddress, Result<usize, FsError>) {
+    ) -> (RuntimeGuestMemory, GuestAddress, Result<usize, FsError>) {
         let request_len = size_of::<InHeader>() + size_of::<IoctlIn>();
         let response_address = GuestAddress(REQUEST_ADDRESS.0 + request_len as u64);
-        let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_000)]).unwrap();
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x10_000)]).unwrap();
         let in_header = InHeader {
             len: request_len as u32,
             opcode: Opcode::Ioctl as u32,

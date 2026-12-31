@@ -1,3 +1,4 @@
+use crate::virtio::ReadView;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, ErrorKind, IsTerminal};
@@ -5,7 +6,6 @@ use std::mem::MaybeUninit;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, OwnedHandle, RawHandle};
 use utils::eventfd::EventFd;
 use utils::windows::AsRawFd;
-use vm_memory::VolatileSlice;
 use windows_sys::Win32::{
     Foundation::FALSE,
     Storage::FileSystem::{FILE_TYPE_PIPE, GetFileType, ReadFile, WriteFile},
@@ -202,7 +202,7 @@ impl AsRawHandle for PortOutputHandle {
 }
 
 impl PortOutput for PortOutputHandle {
-    fn write_volatile(&mut self, buf: &VolatileSlice) -> io::Result<usize> {
+    fn write_volatile(&mut self, buf: ReadView<'_>) -> io::Result<usize> {
         let len = u32::try_from(buf.len()).map_err(|_| {
             io::Error::new(ErrorKind::InvalidInput, "buffer length exceeds u32::MAX")
         })?;
@@ -210,7 +210,7 @@ impl PortOutput for PortOutputHandle {
         let ret = unsafe {
             WriteFile(
                 self.as_raw_handle(),
-                buf.ptr_guard().as_ptr(),
+                buf.as_ptr(),
                 len,
                 &mut bytes_written,
                 std::ptr::null_mut(),

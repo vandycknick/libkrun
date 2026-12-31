@@ -16,7 +16,6 @@ use devices::pci::{
 use devices::virtio::{
     CreatePciTransportError, VIRTIO_PCI_BAR0_SIZE, VirtioDevice, VirtioPciTransport,
 };
-use vm_memory::GuestMemoryMmap;
 use whp::{InterruptDestinationMode, InterruptRequest, InterruptTriggerMode, InterruptType, WhpVm};
 
 use crate::vmm::device_manager::irq::IrqAllocator;
@@ -158,7 +157,7 @@ impl PciHostManager {
     pub fn register_virtio_device(
         &mut self,
         intc: IrqChip,
-        guest_memory: GuestMemoryMmap,
+        guest_memory: devices::virtio::RuntimeGuestMemory,
         device: Arc<Mutex<dyn VirtioDevice>>,
     ) -> Result<arch::x86_64::PciFunctionInfo> {
         if self.next_device > 31 {

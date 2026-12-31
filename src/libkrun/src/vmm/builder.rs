@@ -1451,6 +1451,8 @@ pub fn build_microvm(
         .map_err(StartMicrovmError::Internal)?;
 
     let mut vmm = Vmm {
+        runtime_memory: devices::virtio::RuntimeGuestMemory::untracked(guest_memory.clone())
+            .map_err(|e| StartMicrovmError::GuestMemoryMmap(e.to_string()))?,
         guest_memory,
         shm_manager,
         arch_memory_info,
@@ -2796,7 +2798,7 @@ pub(crate) fn attach_mmio_device(
     intc: IrqChip,
     device: Arc<Mutex<dyn VirtioDevice>>,
 ) -> std::result::Result<(), device_manager::mmio::Error> {
-    let memory = vmm.guest_memory().clone();
+    let memory = vmm.runtime_memory.clone();
     let type_id = device
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2823,7 +2825,7 @@ pub(crate) fn attach_pci_device(
     _intc: IrqChip,
     device: Arc<Mutex<dyn VirtioDevice>>,
 ) -> std::result::Result<(), device_manager::pci::Error> {
-    let guest_memory = vmm.guest_memory.clone();
+    let guest_memory = vmm.runtime_memory.clone();
     let pci = vmm
         .pci_device_manager
         .as_mut()

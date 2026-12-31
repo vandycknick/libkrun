@@ -18,10 +18,10 @@ use super::proxy::{
 #[cfg(windows)]
 use super::tsi_sockopt::GuestOnlyOptions;
 
+use crate::virtio::RuntimeGuestMemory;
 #[cfg(windows)]
 use utils::epoll::Epoll;
 use utils::epoll::EventSet;
-use vm_memory::GuestMemoryMmap;
 
 #[cfg(unix)]
 mod unix;
@@ -65,7 +65,7 @@ pub struct TsiDgramProxy {
     pub(crate) pending_dgram: Option<PendingDgram>,
     #[cfg(target_os = "macos")]
     icmp: Option<icmp_macos::IcmpSocket>,
-    pub(crate) mem: GuestMemoryMmap,
+    pub(crate) mem: RuntimeGuestMemory,
     pub(crate) queue: Arc<Mutex<VirtQueue>>,
     pub(crate) rxq: Arc<Mutex<MuxerRxQ>>,
     pub(crate) rx_cnt: Wrapping<u32>,
@@ -101,7 +101,7 @@ impl TsiDgramProxy {
         id: u64,
         cid: u64,
         req: TsiProxyCreate,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         queue: Arc<Mutex<VirtQueue>>,
         rxq: Arc<Mutex<MuxerRxQ>>,
     ) -> Result<Self, ProxyError> {

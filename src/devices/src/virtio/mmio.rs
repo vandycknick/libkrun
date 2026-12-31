@@ -13,8 +13,9 @@ use super::device::{InterruptHandler, InterruptType, VirtioTransportState};
 use super::*;
 use crate::bus::{BusDevice, BusWriteAction};
 use crate::legacy::IrqChip;
+use crate::virtio::RuntimeGuestMemory;
 use utils::{byte_order, eventfd::EventFd};
-use vm_memory::{GuestAddress, GuestMemoryMmap};
+use vm_memory::GuestAddress;
 
 //TODO crosvm uses 0 here, but IIRC virtio specified some other vendor id that should be used
 const VENDOR_ID: u32 = 0;
@@ -191,7 +192,7 @@ impl InterruptTransport {
 impl MmioTransport {
     /// Constructs a new MMIO transport for the given virtio device.
     pub fn new(
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         intc: IrqChip,
         device: Arc<Mutex<dyn VirtioDevice>>,
     ) -> Result<MmioTransport, CreateMmioTransportError> {
@@ -201,7 +202,7 @@ impl MmioTransport {
 
     /// Only the notifier is shared. Each device owns its status and ACKs.
     pub fn with_interrupt_event(
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         intc: IrqChip,
         device: Arc<Mutex<dyn VirtioDevice>>,
         event: Arc<EventFd>,
@@ -471,7 +472,7 @@ pub(crate) mod tests {
 
     use super::*;
     use crate::legacy::DummyIrqChip;
-    use vm_memory::GuestMemoryMmap;
+    use crate::virtio::RuntimeGuestMemory;
 
     static QUEUE_CONFIG: [QueueConfig; 2] = [QueueConfig::new(16), QueueConfig::new(32)];
 
@@ -534,7 +535,7 @@ pub(crate) mod tests {
 
         fn activate(
             &mut self,
-            _mem: GuestMemoryMmap,
+            _mem: RuntimeGuestMemory,
             _interrupt: InterruptTransport,
             _queues: Vec<DeviceQueue>,
         ) -> ActivateResult {
@@ -555,7 +556,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_new() {
-        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        let m = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
         let dummy = DummyDevice::new();
         let mut d =
             MmioTransport::new(m, DummyIrqChip::new().into(), Arc::new(Mutex::new(dummy))).unwrap();
@@ -601,7 +602,7 @@ pub(crate) mod tests {
 
     #[test]
     fn interrupt_transport_forwards_notifications_to_mmio() {
-        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        let mem = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
         let transport = MmioTransport::new(
             mem,
             DummyIrqChip::new().into(),
@@ -624,7 +625,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_bus_device_read() {
-        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        let m = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
         let mut d = MmioTransport::new(
             m,
             DummyIrqChip::new().into(),
@@ -707,7 +708,7 @@ pub(crate) mod tests {
     #[test]
     #[allow(clippy::cognitive_complexity)]
     fn test_bus_device_write() {
-        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        let m = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
         let dummy_dev = Arc::new(Mutex::new(DummyDevice::new()));
         let mut d = MmioTransport::new(m, DummyIrqChip::new().into(), dummy_dev.clone()).unwrap();
         let mut buf = vec![0; 5];
@@ -868,7 +869,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_bus_device_activate() {
-        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        let m = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
         let mut d = MmioTransport::new(
             m,
             DummyIrqChip::new().into(),
@@ -980,7 +981,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_bus_device_reset() {
-        let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        let m = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
 
         let mut d = MmioTransport::new(
             m,
@@ -1054,12 +1055,11 @@ pub(crate) mod tests {
         use crate::virtio::block::{Block, CacheType, DiskFormat, SyncMode};
         use crate::virtio::queue::tests::VirtQueue;
         use utils::eventfd::EFD_NONBLOCK;
-        use vm_memory::Bytes;
 
         struct RunningRaw {
             transport: MmioTransport,
             block: Arc<Mutex<Block>>,
-            memory: GuestMemoryMmap,
+            memory: RuntimeGuestMemory,
             kick: Arc<EventFd>,
             used_index: GuestAddress,
             available_index: GuestAddress,
@@ -1085,7 +1085,7 @@ pub(crate) mod tests {
                     )
                     .expect("open real Raw device"),
                 ));
-                let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x3000)])
+                let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x3000)])
                     .expect("real guest memory");
                 let queue = VirtQueue::new(GuestAddress(0), &memory, 8);
                 queue.dtable[0].set(0x1000, 16, 1, 1);

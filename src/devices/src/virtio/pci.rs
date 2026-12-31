@@ -12,9 +12,10 @@ use crate::pci::{
     PCI_CONVENTIONAL_CONFIG_SPACE_SIZE, PCI_UNIMPLEMENTED_READ_BYTE, PciBarAccess, PciFunction,
     PciIntxLine, PciMsiSender, PciQueueNotifications,
 };
+use crate::virtio::RuntimeGuestMemory;
 use utils::eventfd::EventFd;
 use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1;
-use vm_memory::{Address, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Address, GuestAddress};
 
 use super::device::{InterruptHandler, InterruptType, VirtioTransportState};
 use super::{InterruptTransport, VirtioDevice, device_status};
@@ -672,7 +673,7 @@ pub struct VirtioPciTransport {
 impl VirtioPciTransport {
     /// Without an `msi_sender` the function has no MSI-X capability and only uses INTx.
     pub fn new(
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         device: Arc<Mutex<dyn VirtioDevice>>,
         interrupt_line: u8,
         intx_line: Arc<dyn PciIntxLine>,
@@ -1673,7 +1674,7 @@ mod tests {
 
         fn activate(
             &mut self,
-            _mem: GuestMemoryMmap,
+            _mem: RuntimeGuestMemory,
             _interrupt: InterruptTransport,
             _queues: Vec<DeviceQueue>,
         ) -> ActivateResult {
@@ -1719,7 +1720,7 @@ mod tests {
         config_len: u32,
     ) -> Result<(VirtioPciTransport, Arc<DummyIntxLine>), CreatePciTransportError> {
         let mem =
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), TEST_GUEST_MEMORY_SIZE)]).unwrap();
+            RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), TEST_GUEST_MEMORY_SIZE)]).unwrap();
         let intx_line = Arc::new(DummyIntxLine::default());
         let transport = VirtioPciTransport::new(
             mem,

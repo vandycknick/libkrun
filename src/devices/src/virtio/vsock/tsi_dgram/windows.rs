@@ -35,8 +35,8 @@ use super::super::tsi_wire::{
 use super::super::windows::sockaddr_storage::{
     SockaddrStorage, storage_to_winsock, winsock_to_storage,
 };
+use crate::virtio::RuntimeGuestMemory;
 use utils::epoll::EventSet;
-use vm_memory::GuestMemoryMmap;
 
 #[derive(Default)]
 struct PacketControl([usize; 16]);
@@ -188,7 +188,7 @@ pub(crate) fn create(
     id: u64,
     cid: u64,
     req: TsiProxyCreate,
-    mem: GuestMemoryMmap,
+    mem: RuntimeGuestMemory,
     queue: Arc<Mutex<VirtQueue>>,
     rxq: Arc<Mutex<MuxerRxQ>>,
 ) -> Result<super::TsiDgramProxy, ProxyError> {

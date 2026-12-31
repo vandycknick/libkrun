@@ -1,4 +1,4 @@
-use vm_memory::GuestMemoryMmap;
+use crate::virtio::RuntimeGuestMemory;
 use windows_sys::Win32::System::Memory::DiscardVirtualMemory;
 
 use super::device::{FreeRange, coalesce};
@@ -18,7 +18,7 @@ impl FreePageReclaim {
     /// false: the report can be used right away.
     pub(super) fn release(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &RuntimeGuestMemory,
         head: u16,
         ranges: Vec<FreeRange>,
     ) -> bool {
@@ -32,7 +32,7 @@ impl FreePageReclaim {
     /// The tests use it to count the calls.
     pub(super) fn release_with(
         &mut self,
-        mem: &GuestMemoryMmap,
+        mem: &RuntimeGuestMemory,
         _head: u16,
         ranges: Vec<FreeRange>,
         mut discard: impl FnMut(&FreeRange),

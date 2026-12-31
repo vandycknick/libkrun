@@ -64,6 +64,7 @@ pub use self::rtc::*;
 #[cfg(feature = "vhost-user")]
 pub use self::vhost_user::VhostUserDevice;
 pub use self::vsock::*;
+pub use arch::guest_memory::{HostReadGuard, HostWriteGuard, ReadView, WriteView};
 
 /// Host socket channels supported by the cross-domain capset.
 #[cfg_attr(

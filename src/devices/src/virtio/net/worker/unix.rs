@@ -3,8 +3,9 @@ use std::os::fd::AsRawFd;
 use std::result;
 use std::thread;
 
+use crate::virtio::RuntimeGuestMemory;
 use utils::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::GuestAddress;
 
 use crate::virtio::net::backend::ConnectError;
 use crate::virtio::net::backend::{NetBackend, ReadError, WriteError};
@@ -24,7 +25,7 @@ pub struct NetWorker {
     tx_q: DeviceQueue,
     interrupt: InterruptTransport,
 
-    mem: GuestMemoryMmap,
+    mem: RuntimeGuestMemory,
     backend: Box<dyn NetBackend + Send>,
 
     rx_frame_buf: [u8; MAX_BUFFER_SIZE],
@@ -42,7 +43,7 @@ impl NetWorker {
         rx_q: DeviceQueue,
         tx_q: DeviceQueue,
         interrupt: InterruptTransport,
-        mem: GuestMemoryMmap,
+        mem: RuntimeGuestMemory,
         _vnet_features: u64,
         cfg_backend: &VirtioNetBackend,
     ) -> Result<Self, ConnectError> {
