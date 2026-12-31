@@ -5,19 +5,27 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
 
+use crate::vmm::device_manager::irq::{IrqAllocator, IrqsExhausted, X86_MANAGED_MMIO_IRQ_MAX};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
 use std::{fmt, io};
 
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+use crate::vmm::device_manager::quiescence::LegacyHandle;
+use crate::vmm::device_manager::quiescence::{
+    AttachmentIdentity, DeviceQuiescence, LegacyAttachment, LegacyKind, ManagerError,
+};
+use crate::vmm::linux::vstate::VmFdOwner;
 use devices::DeviceType;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use devices::fdt::DeviceInfoForFDT;
 use devices::legacy::IrqChip;
-use devices::virtio::{MmioTransport, VirtioDevice};
 use kernel::cmdline as kernel_cmdline;
 use kvm_ioctls::{IoEventAddress, VmFd};
+use polly::event_manager::{BarrierKey, BarrierRequest};
 use utils::eventfd::EventFd;
-
-use crate::vmm::device_manager::irq::{IrqAllocator, IrqsExhausted};
 
 /// Errors for MMIO device manager.
 #[allow(clippy::enum_variant_names)]
@@ -38,6 +46,9 @@ pub enum Error {
     RegisterIoEvent(kvm_ioctls::Error),
     /// Registering an IRQ FD failed.
     RegisterIrqFd(kvm_ioctls::Error),
+    Provider(devices::virtio::lifecycle::ProviderFault),
+    BarrierActive,
+    DeviceLock,
     /// Failed to create vhost-user device.
     #[cfg(all(feature = "vhost-user", target_os = "linux"))]
     VhostUserDevice(io::Error),
@@ -45,20 +56,23 @@ pub enum Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
-        match *self {
-            Error::CreateMmioTransport(ref e) => {
+        match self {
+            Error::CreateMmioTransport(e) => {
                 write!(f, "failed to create mmio transport for the device {e}")
             }
-            Error::BusError(ref e) => write!(f, "failed to perform bus operation: {e}"),
-            Error::Cmdline(ref e) => {
+            Error::BusError(e) => write!(f, "failed to perform bus operation: {e}"),
+            Error::Cmdline(e) => {
                 write!(f, "unable to add device to kernel command line: {e}")
             }
-            Error::EventFd(ref e) => write!(f, "failed to create or clone event descriptor: {e}"),
+            Error::EventFd(e) => write!(f, "failed to create or clone event descriptor: {e}"),
             Error::IrqsExhausted => write!(f, "no more IRQs are available"),
-            Error::RegisterIoEvent(ref e) => write!(f, "failed to register IO event: {e}"),
-            Error::RegisterIrqFd(ref e) => write!(f, "failed to register irqfd: {e}"),
+            Error::RegisterIoEvent(e) => write!(f, "failed to register IO event: {e}"),
+            Error::RegisterIrqFd(e) => write!(f, "failed to register irqfd: {e}"),
+            Error::Provider(e) => write!(f, "failed to bind transport attachment: {e:?}"),
+            Error::BarrierActive => write!(f, "device topology is fenced"),
+            Error::DeviceLock => write!(f, "device lock unavailable"),
             #[cfg(all(feature = "vhost-user", target_os = "linux"))]
-            Error::VhostUserDevice(ref e) => write!(f, "failed to create vhost-user device: {e}"),
+            Error::VhostUserDevice(e) => write!(f, "failed to create vhost-user device: {e}"),
         }
     }
 }
@@ -83,17 +97,261 @@ type Result<T> = ::std::result::Result<T, Error>;
 /// Currently hardcoded to 4K.
 const MMIO_LEN: u64 = 0x1000;
 
+/// One actual event object/GSI registration. Independent event objects sharing a
+/// GSI are deliberately separate routes.
+pub struct IrqRoute {
+    pub gsi: u32,
+    pub members: Vec<u64>,
+    event: Arc<EventFd>,
+    registered: bool,
+}
+
+#[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct NativeIrqRouteProbe {
+    pub gsi: u32,
+    pub members: Vec<u64>,
+    pub registered: bool,
+    pub ioapic_irr: Option<bool>,
+    pub ioapic_route: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RouteTransition {
+    Fence,
+    Rearm,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RouteFault {
+    ForeignBarrier,
+    InvalidTransition,
+    ProducersNotQuiesced,
+    Deadline,
+    Native {
+        gsi: u32,
+        error: kvm_ioctls::Error,
+    },
+    Host {
+        kind: io::ErrorKind,
+        raw_os_error: Option<i32>,
+    },
+    WorkerPanicked,
+    WorkerPoisoned,
+}
+
+impl From<io::Error> for RouteFault {
+    fn from(error: io::Error) -> Self {
+        Self::Host {
+            kind: error.kind(),
+            raw_os_error: error.raw_os_error(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RouteError {
+    pub key: BarrierKey,
+    pub request: Option<BarrierRequest>,
+    pub transition: RouteTransition,
+    pub fault: RouteFault,
+}
+
+impl fmt::Display for RouteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "IRQ route {:?} for {:?}: {:?}",
+            self.transition, self.key, self.fault
+        )
+    }
+}
+
+impl std::error::Error for RouteError {}
+
+struct RouteWork {
+    routes: Vec<IrqRoute>,
+    request: BarrierRequest,
+    transition: RouteTransition,
+    failure: Option<RouteFault>,
+}
+
+struct RouteWorker {
+    work: Arc<Mutex<RouteWork>>,
+    handle: JoinHandle<()>,
+}
+
+fn run_route_work(vm: Arc<VmFdOwner>, work: &Mutex<RouteWork>) {
+    let mut work = match work.lock() {
+        Ok(work) => work,
+        Err(_) => return,
+    };
+    let request = work.request;
+    let transition = work.transition;
+    for index in 0..work.routes.len() {
+        if Instant::now() >= request.deadline {
+            work.failure = Some(RouteFault::Deadline);
+            break;
+        }
+        let route = &mut work.routes[index];
+        let result = match (transition, route.registered) {
+            (RouteTransition::Fence, true) => vm.unregister_irqfd(&route.event, route.gsi),
+            (RouteTransition::Rearm, false) => vm.register_irqfd(&route.event, route.gsi),
+            _ => continue,
+        };
+        if let Err(error) = result {
+            let gsi = route.gsi;
+            work.failure = Some(RouteFault::Native { gsi, error });
+            break;
+        }
+        route.registered = transition == RouteTransition::Rearm;
+        if Instant::now() >= request.deadline {
+            work.failure = Some(RouteFault::Deadline);
+            break;
+        }
+    }
+}
+
 /// Manages the complexities of registering a MMIO device.
 pub struct MMIODeviceManager {
     pub bus: devices::Bus,
     mmio_base: u64,
     irqs: IrqAllocator,
-    #[cfg(target_arch = "x86_64")]
-    shared_irq: Option<(u32, Arc<EventFd>)>,
+    restore_irq: Option<u32>,
     device_info: Vec<(DeviceType, MMIODeviceInfo)>,
+    pub quiescence: DeviceQuiescence,
+    routes: Vec<IrqRoute>,
+    #[cfg(target_arch = "x86_64")]
+    shared_irq: Option<usize>,
+    route_request: Option<(BarrierRequest, RouteTransition)>,
+    route_failure: Option<RouteError>,
+    route_worker: Option<RouteWorker>,
+    #[cfg(target_arch = "x86_64")]
+    legacy_route_range: Option<std::ops::Range<usize>>,
+    #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+    diagnostic_io_bus: Option<devices::Bus>,
 }
 
 impl MMIODeviceManager {
+    #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+    pub fn diagnostic_irq_routes(
+        &self,
+        vm: &VmFd,
+    ) -> std::result::Result<Vec<NativeIrqRouteProbe>, String> {
+        if self.route_worker.is_some() {
+            return Err("IRQ route ownership still in flight".into());
+        }
+        let mut chip = kvm_bindings::kvm_irqchip {
+            chip_id: kvm_bindings::KVM_IRQCHIP_IOAPIC,
+            ..Default::default()
+        };
+        vm.get_irqchip(&mut chip)
+            .map_err(|error| format!("GET_IRQCHIP/observe: {error}"))?;
+        if chip.chip_id != kvm_bindings::KVM_IRQCHIP_IOAPIC {
+            return Err("native IOAPIC observation tag mismatch".into());
+        }
+        // GET_IRQCHIP returns the union member selected by chip_id.
+        let ioapic = unsafe { chip.chip.ioapic };
+        self.routes
+            .iter()
+            .map(|route| {
+                let native = usize::try_from(route.gsi)
+                    .ok()
+                    .and_then(|index| ioapic.redirtbl.get(index));
+                Ok(NativeIrqRouteProbe {
+                    gsi: route.gsi,
+                    members: route.members.clone(),
+                    registered: route.registered,
+                    ioapic_irr: native
+                        .and_then(|_| 1_u32.checked_shl(route.gsi))
+                        .map(|mask| ioapic.irr & mask != 0),
+                    // Each redirection entry is the documented raw 64-bit union.
+                    ioapic_route: native.map(|entry| unsafe { entry.bits }),
+                })
+            })
+            .collect()
+    }
+
+    #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+    pub fn bind_probe_io_bus(&mut self, bus: devices::Bus) -> std::result::Result<(), String> {
+        if self.diagnostic_io_bus.is_some() {
+            return Err("actual diagnostic IO bus already bound".into());
+        }
+        self.diagnostic_io_bus = Some(bus);
+        Ok(())
+    }
+
+    #[cfg(any(test, not(feature = "tee")))]
+    pub fn execution_irq_routes(
+        &self,
+    ) -> std::result::Result<Vec<crate::vmm::execution::IrqRouteIdentity>, String> {
+        if self.route_worker.is_some() {
+            return Err("IRQ route ownership still in flight".into());
+        }
+        let mut routes = self
+            .routes
+            .iter()
+            .map(|route| crate::vmm::execution::IrqRouteIdentity {
+                gsi: route.gsi,
+                members: route.members.clone(),
+            })
+            .collect::<Vec<_>>();
+        for route in &mut routes {
+            route.members.sort_unstable();
+        }
+        routes.sort();
+        Ok(routes)
+    }
+
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
+    pub fn set_restore_position(&mut self, address: u64, irq: u32) -> Result<()> {
+        if self.route_request.is_some() {
+            return Err(Error::BarrierActive);
+        }
+        Self::validate_restore_position(address, irq, arch::IRQ_MAX)?;
+        self.mmio_base = address;
+        self.restore_irq = Some(irq);
+        Ok(())
+    }
+
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
+    pub(crate) fn validate_restore_position(address: u64, irq: u32, last_irq: u32) -> Result<()> {
+        if irq < arch::IRQ_BASE
+            || irq > last_irq
+            || address < arch::MMIO_MEM_START
+            || address.checked_add(MMIO_LEN).is_none()
+            || !address.is_multiple_of(MMIO_LEN)
+        {
+            return Err(Error::BarrierActive);
+        }
+        Ok(())
+    }
+
+    #[cfg(any(test, not(any(feature = "tee", feature = "aws-nitro"))))]
+    pub fn register_restored_irq(
+        &mut self,
+        vm: &VmFd,
+        gsi: u32,
+        event: EventFd,
+        address: u64,
+    ) -> Result<()> {
+        if self.route_request.is_some() {
+            return Err(Error::BarrierActive);
+        }
+        self.routes.push(IrqRoute {
+            gsi,
+            members: vec![address],
+            event: Arc::new(event),
+            registered: false,
+        });
+        if let Some(route) = self.routes.last_mut() {
+            vm.register_irqfd(&route.event, gsi)
+                .map_err(Error::RegisterIrqFd)?;
+            route.registered = true;
+        }
+        Ok(())
+    }
+
     /// Create a new DeviceManager handling mmio devices (virtio net, block).
     pub fn new(mmio_base: &mut u64, irqs: IrqAllocator) -> MMIODeviceManager {
         if cfg!(any(target_arch = "aarch64", target_arch = "riscv64")) {
@@ -102,11 +360,329 @@ impl MMIODeviceManager {
         MMIODeviceManager {
             mmio_base: *mmio_base,
             irqs,
-            #[cfg(target_arch = "x86_64")]
-            shared_irq: None,
+            restore_irq: None,
             bus: devices::Bus::new(),
             device_info: Vec::new(),
+            quiescence: DeviceQuiescence::default(),
+            routes: Vec::new(),
+            #[cfg(target_arch = "x86_64")]
+            shared_irq: None,
+            route_request: None,
+            route_failure: None,
+            route_worker: None,
+            #[cfg(target_arch = "x86_64")]
+            legacy_route_range: None,
+            #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
+            diagnostic_io_bus: None,
         }
+    }
+
+    fn virtio_route(&mut self) -> Result<usize> {
+        let (irq, shared) = if let Some(irq) = self.restore_irq.take() {
+            // Saved guests retain their GSI topology, including the old x86 shared line.
+            if let Some(index) = self.routes.iter().position(|route| route.gsi == irq) {
+                if cfg!(target_arch = "x86_64")
+                    && matches!(irq, X86_MANAGED_MMIO_IRQ_MAX | arch::IRQ_MAX)
+                    && self.device_info.iter().any(|(kind, info)| {
+                        matches!(kind, DeviceType::Virtio(_)) && info._irq == irq
+                    })
+                {
+                    return Ok(index);
+                }
+                return Err(Error::BarrierActive);
+            }
+            (irq, false)
+        } else {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(index) = self.shared_irq {
+                return Ok(index);
+            }
+            self.irqs.alloc_with_last()?
+        };
+        let index = self.routes.len();
+        self.routes.push(IrqRoute {
+            gsi: irq,
+            members: Vec::new(),
+            event: Arc::new(EventFd::new(0).map_err(Error::EventFd)?),
+            registered: false,
+        });
+        #[cfg(target_arch = "x86_64")]
+        if shared {
+            self.shared_irq = Some(index);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = shared;
+        Ok(index)
+    }
+
+    pub fn irq_routes(&self) -> Option<&[IrqRoute]> {
+        if self.route_worker.is_some() {
+            None
+        } else {
+            Some(&self.routes)
+        }
+    }
+
+    pub fn preflight_quiesce(&self) -> std::result::Result<(), ManagerError> {
+        self.quiescence.preflight_quiesce()
+    }
+
+    /// Native deassignment runs on an owned worker, after every producer is quiet.
+    /// The control owner must poll this completion while servicing control/exit.
+    pub fn begin_irq_fence(
+        &mut self,
+        vm: Arc<VmFdOwner>,
+        request: BarrierRequest,
+    ) -> std::result::Result<(), RouteError> {
+        if self.route_request.is_some() {
+            return Err(Self::route_error(
+                request,
+                RouteTransition::Fence,
+                RouteFault::InvalidTransition,
+            ));
+        }
+        if !self.quiescence.fully_quiesced(request.key).map_err(|_| {
+            Self::route_error(
+                request,
+                RouteTransition::Fence,
+                RouteFault::ProducersNotQuiesced,
+            )
+        })? {
+            return Err(Self::route_error(
+                request,
+                RouteTransition::Fence,
+                RouteFault::ProducersNotQuiesced,
+            ));
+        }
+        self.start_route_work(vm, request, RouteTransition::Fence)
+    }
+
+    /// Routes are restored before workers, callback ingress and CPU release.
+    /// Cancellation names the original fence but has its own absolute deadline.
+    pub fn begin_irq_rearm(
+        &mut self,
+        vm: Arc<VmFdOwner>,
+        fenced: BarrierKey,
+        request: BarrierRequest,
+    ) -> std::result::Result<(), RouteError> {
+        match self.route_request {
+            Some((original, RouteTransition::Fence))
+                if original.key == fenced && self.route_worker.is_none() => {}
+            _ => {
+                return Err(Self::route_error(
+                    request,
+                    RouteTransition::Rearm,
+                    RouteFault::ForeignBarrier,
+                ));
+            }
+        }
+        if request.key.generation != fenced.generation || request.key.operation == fenced.operation
+        {
+            return Err(Self::route_error(
+                request,
+                RouteTransition::Rearm,
+                RouteFault::ForeignBarrier,
+            ));
+        }
+        if self.route_failure.as_ref().is_some_and(|error| {
+            matches!(
+                error.fault,
+                RouteFault::WorkerPanicked | RouteFault::WorkerPoisoned,
+            )
+        }) {
+            return Err(Self::route_error(
+                request,
+                RouteTransition::Rearm,
+                RouteFault::InvalidTransition,
+            ));
+        }
+        self.start_route_work(vm, request, RouteTransition::Rearm)
+    }
+
+    pub fn poll_irq_routes(
+        &mut self,
+        key: BarrierKey,
+    ) -> std::result::Result<Poll<()>, RouteError> {
+        let (request, transition) = self.route_request.ok_or(RouteError {
+            key,
+            request: None,
+            transition: RouteTransition::Fence,
+            fault: RouteFault::ForeignBarrier,
+        })?;
+        if request.key != key {
+            return Err(Self::route_error(
+                request,
+                transition,
+                RouteFault::ForeignBarrier,
+            ));
+        }
+        if self
+            .route_worker
+            .as_ref()
+            .is_some_and(|worker| !worker.handle.is_finished())
+        {
+            if Instant::now() >= request.deadline {
+                let error = Self::route_error(request, transition, RouteFault::Deadline);
+                return Err(*self.route_failure.get_or_insert(error));
+            }
+            return self.route_failure.map_or(Ok(Poll::Pending), Err);
+        }
+        if let Some(worker) = self.route_worker.take() {
+            let panicked = worker.handle.join().is_err();
+            let mut work = match worker.work.lock() {
+                Ok(work) => work,
+                Err(poisoned) => {
+                    let mut work = poisoned.into_inner();
+                    self.routes = std::mem::take(&mut work.routes);
+                    let error = Self::route_error(request, transition, RouteFault::WorkerPoisoned);
+                    return Err(*self.route_failure.get_or_insert(error));
+                }
+            };
+            self.routes = std::mem::take(&mut work.routes);
+            if panicked {
+                let error = Self::route_error(request, transition, RouteFault::WorkerPanicked);
+                return Err(*self.route_failure.get_or_insert(error));
+            }
+            if let Some(fault) = work.failure.take() {
+                let error = Self::route_error(request, transition, fault);
+                return Err(*self.route_failure.get_or_insert(error));
+            }
+        }
+        if Instant::now() >= request.deadline {
+            let error = Self::route_error(request, transition, RouteFault::Deadline);
+            return Err(*self.route_failure.get_or_insert(error));
+        }
+        if let Some(error) = &self.route_failure {
+            return Err(*error);
+        }
+        if transition == RouteTransition::Rearm {
+            self.route_request = None;
+        }
+        Ok(Poll::Ready(()))
+    }
+
+    pub fn irq_barrier_key(&self) -> Option<BarrierKey> {
+        self.route_request.map(|(request, _)| request.key)
+    }
+
+    /// Terminal ownership progress, independent of an expired caller's key.
+    /// A retained transition error is not evidence that its worker has stopped.
+    pub fn poll_irq_cleanup(&mut self) -> bool {
+        if let Some((request, _)) = self.route_request {
+            let _ = self.poll_irq_routes(request.key);
+        }
+        self.route_worker.is_none()
+    }
+
+    fn start_route_work(
+        &mut self,
+        vm: Arc<VmFdOwner>,
+        request: BarrierRequest,
+        transition: RouteTransition,
+    ) -> std::result::Result<(), RouteError> {
+        if Instant::now() >= request.deadline {
+            return Err(Self::route_error(request, transition, RouteFault::Deadline));
+        }
+        if self.route_worker.is_some() {
+            return Err(Self::route_error(
+                request,
+                transition,
+                RouteFault::InvalidTransition,
+            ));
+        }
+        let work = Arc::new(Mutex::new(RouteWork {
+            routes: std::mem::take(&mut self.routes),
+            request,
+            transition,
+            failure: None,
+        }));
+        let worker_work = work.clone();
+        self.route_request = Some((request, transition));
+        self.route_failure = None;
+        match thread::Builder::new()
+            .name("irq-route-barrier".into())
+            .spawn(move || {
+                run_route_work(vm, &worker_work);
+            }) {
+            Ok(handle) => {
+                self.route_worker = Some(RouteWorker { work, handle });
+                Ok(())
+            }
+            Err(error) => {
+                let mut work = match work.lock() {
+                    Ok(work) => work,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                self.routes = std::mem::take(&mut work.routes);
+                let error = Self::route_error(request, transition, RouteFault::from(error));
+                self.route_failure = Some(error);
+                Err(error)
+            }
+        }
+    }
+
+    fn route_error(
+        request: BarrierRequest,
+        transition: RouteTransition,
+        fault: RouteFault,
+    ) -> RouteError {
+        RouteError {
+            key: request.key,
+            request: Some(request),
+            transition,
+            fault,
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    fn retain_legacy_routes(
+        &mut self,
+        legacy: &crate::vmm::device_manager::legacy::PortIODeviceManager,
+    ) -> Result<()> {
+        if self.legacy_route_range.is_some() || self.route_request.is_some() {
+            return Err(Error::BarrierActive);
+        }
+        let start = self.routes.len();
+        self.legacy_route_range = Some(start..start);
+        #[cfg(feature = "native-device-probe")]
+        {
+            self.diagnostic_io_bus = Some(legacy.io_bus.clone());
+        }
+        legacy.retain_live_inventory(&mut self.quiescence);
+        for ((gsi, event), address) in legacy
+            .irq_events()
+            .into_iter()
+            .zip([0x3f8, 0x2f8, 0x3e8, 0x2e8, 0x60])
+        {
+            self.routes.push(IrqRoute {
+                gsi,
+                members: vec![address],
+                event: Arc::new(event.try_clone().map_err(Error::EventFd)?),
+                registered: false,
+            });
+            if let Some(range) = &mut self.legacy_route_range {
+                range.end = self.routes.len();
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    pub fn register_legacy_irq_routes(
+        &mut self,
+        vm: &VmFd,
+        legacy: &crate::vmm::device_manager::legacy::PortIODeviceManager,
+    ) -> Result<()> {
+        self.retain_legacy_routes(legacy)?;
+        if let Some(range) = &self.legacy_route_range {
+            for index in range.clone() {
+                let route = &mut self.routes[index];
+                vm.register_irqfd(&route.event, route.gsi)
+                    .map_err(Error::RegisterIrqFd)?;
+                route.registered = true;
+            }
+        }
+        Ok(())
     }
 
     /// Register a MMIO IOAPIC device.
@@ -117,45 +693,48 @@ impl MMIODeviceManager {
     ) -> Result<()> {
         if let Some(intc) = intc {
             let (addr, size) = {
-                let intc = intc.lock().unwrap();
+                let intc = intc.lock().map_err(|_| Error::DeviceLock)?;
                 (intc.get_mmio_addr(), intc.get_mmio_size())
             };
             self.bus.insert(intc, addr, size).map_err(Error::BusError)?;
+            self.quiescence.retain_legacy(LegacyAttachment {
+                kind: LegacyKind::InterruptController,
+                address: addr,
+                irq: None,
+            });
         }
 
         Ok(())
     }
 
-    /// Register a virtio device with its manager-owned interrupt route.
+    /// Construct and register a device with its manager-owned IRQ notification.
     pub fn register_mmio_device(
         &mut self,
         vm: &VmFd,
         memory: devices::virtio::RuntimeGuestMemory,
         intc: IrqChip,
-        device: Arc<Mutex<dyn VirtioDevice>>,
+        device: Arc<Mutex<dyn devices::virtio::VirtioDevice>>,
         type_id: u32,
+        device_id: String,
     ) -> Result<(u64, u32)> {
-        #[cfg(target_arch = "x86_64")]
-        let (irq, event, register, shared) = match &self.shared_irq {
-            Some((irq, event)) => (*irq, event.clone(), false, true),
-            None => {
-                let (irq, last) = self.irqs.alloc_with_last()?;
-                (
-                    irq,
-                    Arc::new(EventFd::new(0).map_err(Error::EventFd)?),
-                    true,
-                    last,
-                )
-            }
-        };
-        #[cfg(not(target_arch = "x86_64"))]
-        let (irq, event, register) = (
-            self.irqs.alloc()?,
-            Arc::new(EventFd::new(0).map_err(Error::EventFd)?),
-            true,
-        );
-        let mut mmio_device =
-            MmioTransport::with_interrupt_event(memory, intc, device, event.clone())?;
+        if self.route_request.is_some() {
+            return Err(Error::BarrierActive);
+        }
+
+        let route_index = self.virtio_route()?;
+        let irq = self.routes[route_index].gsi;
+        let shared_event = self.routes[route_index].event.clone();
+
+        let mut mmio_device = devices::virtio::MmioTransport::with_interrupt_event(
+            memory,
+            intc,
+            device,
+            shared_event,
+        )
+        .map_err(Error::CreateMmioTransport)?;
+        mmio_device
+            .set_attachment_address(self.mmio_base)
+            .map_err(Error::Provider)?;
 
         for (i, queue_evt) in mmio_device.queue_evts().iter().enumerate() {
             if mmio_device.queue_is_sync(i) {
@@ -169,20 +748,30 @@ impl MMIODeviceManager {
                 .map_err(Error::RegisterIoEvent)?;
         }
 
-        if register {
-            vm.register_irqfd(&event, irq)
+        if !self.routes[route_index].registered {
+            vm.register_irqfd(&self.routes[route_index].event, irq)
                 .map_err(Error::RegisterIrqFd)?;
-            #[cfg(target_arch = "x86_64")]
-            if shared {
-                self.shared_irq = Some((irq, event));
-            }
+            self.routes[route_index].registered = true;
         }
 
         mmio_device.set_irq_line(irq);
 
+        let device = mmio_device.device();
+        let transport = Arc::new(Mutex::new(mmio_device));
         self.bus
-            .insert(Arc::new(Mutex::new(mmio_device)), self.mmio_base, MMIO_LEN)
+            .insert(transport.clone(), self.mmio_base, MMIO_LEN)
             .map_err(Error::BusError)?;
+        self.routes[route_index].members.push(self.mmio_base);
+        self.quiescence.retain_transport(
+            AttachmentIdentity {
+                device_type: DeviceType::Virtio(type_id),
+                configured_id: device_id,
+                address: self.mmio_base,
+                irq,
+            },
+            transport,
+            device,
+        );
         let ret = (self.mmio_base, irq);
         self.device_info.push((
             DeviceType::Virtio(type_id),
@@ -193,7 +782,6 @@ impl MMIODeviceManager {
             },
         ));
         self.mmio_base += MMIO_LEN;
-
         Ok(ret)
     }
 
@@ -229,18 +817,40 @@ impl MMIODeviceManager {
     ) -> Result<()> {
         let irq = self.irqs.alloc()?;
 
-        vm.register_irqfd(serial.lock().unwrap().interrupt_evt(), irq)
+        let event = Arc::new(
+            serial
+                .lock()
+                .map_err(|_| Error::DeviceLock)?
+                .interrupt_evt()
+                .try_clone()
+                .map_err(Error::EventFd)?,
+        );
+        vm.register_irqfd(&event, irq)
             .map_err(Error::RegisterIrqFd)?;
+        self.routes.push(IrqRoute {
+            gsi: irq,
+            members: vec![self.mmio_base],
+            event,
+            registered: true,
+        });
 
         {
-            let mut serial = serial.lock().unwrap();
+            let mut serial = serial.lock().map_err(|_| Error::DeviceLock)?;
             serial.set_intc(intc);
             serial.set_irq_line(irq);
         }
 
         self.bus
-            .insert(serial, self.mmio_base, MMIO_LEN)
+            .insert(serial.clone(), self.mmio_base, MMIO_LEN)
             .map_err(Error::BusError)?;
+        self.quiescence.retain_legacy_device(
+            LegacyAttachment {
+                kind: LegacyKind::Serial,
+                address: self.mmio_base,
+                irq: Some(irq),
+            },
+            LegacyHandle::Serial(serial),
+        );
 
         cmdline
             .insert(
@@ -273,14 +883,30 @@ impl MMIODeviceManager {
         let irq = self.irqs.alloc()?;
 
         // Attaching the RTC device.
-        let rtc_evt = EventFd::new(utils::eventfd::EFD_NONBLOCK).map_err(Error::EventFd)?;
-        let device = devices::legacy::RTC::new(rtc_evt.try_clone().map_err(Error::EventFd)?);
+        let rtc_evt = Arc::new(EventFd::new(utils::eventfd::EFD_NONBLOCK).map_err(Error::EventFd)?);
+        let device = Arc::new(Mutex::new(devices::legacy::RTC::new(
+            rtc_evt.try_clone().map_err(Error::EventFd)?,
+        )));
         vm.register_irqfd(&rtc_evt, irq)
             .map_err(Error::RegisterIrqFd)?;
+        self.routes.push(IrqRoute {
+            gsi: irq,
+            members: vec![self.mmio_base],
+            event: rtc_evt,
+            registered: true,
+        });
 
         self.bus
-            .insert(Arc::new(Mutex::new(device)), self.mmio_base, MMIO_LEN)
+            .insert(device.clone(), self.mmio_base, MMIO_LEN)
             .map_err(Error::BusError)?;
+        self.quiescence.retain_legacy_device(
+            LegacyAttachment {
+                kind: LegacyKind::Rtc,
+                address: self.mmio_base,
+                irq: Some(irq),
+            },
+            LegacyHandle::Rtc(device),
+        );
 
         let ret = self.mmio_base;
         self.device_info.push((
@@ -388,6 +1014,7 @@ mod tests {
                 DummyIrqChip::new().into(),
                 device,
                 type_id,
+                format!("device-{type_id}"),
             )?;
             #[cfg(target_arch = "x86_64")]
             self.add_device_to_cmdline(_cmdline, mmio_base, _irq)?;
@@ -478,6 +1105,44 @@ mod tests {
     }
 
     #[test]
+    #[cfg(all(target_arch = "x86_64", not(feature = "tee")))]
+    fn restore_keeps_original_rtc_slot_and_shared_irq() {
+        let memory = guest_memory();
+        let vm = builder::setup_vm(&memory, &mut arch::ArchMemoryInfo::default(), false).unwrap();
+        let _ioapic = KvmIoapic::new(vm.fd()).unwrap();
+        let runtime = devices::virtio::RuntimeGuestMemory::untracked(memory).unwrap();
+        let mut base = arch::MMIO_MEM_START;
+        let mut manager = MMIODeviceManager::new(
+            &mut base,
+            IrqAllocator::new(arch::IRQ_BASE, arch::IRQ_MAX, arch::IRQ_RESERVED),
+        );
+        for (index, irq) in [8, 15, 15].into_iter().enumerate() {
+            let address = base + index as u64 * MMIO_LEN;
+            manager.set_restore_position(address, irq).unwrap();
+            let rng = Arc::new(Mutex::new(devices::virtio::Rng::new().unwrap()));
+            let route = manager
+                .register_mmio_device(
+                    vm.fd(),
+                    runtime.clone(),
+                    DummyIrqChip::new().into(),
+                    rng,
+                    4,
+                    format!("rng{index}"),
+                )
+                .unwrap();
+            assert_eq!(route, (address, irq));
+        }
+        let routes = manager.execution_irq_routes().unwrap();
+        assert_eq!(routes.len(), 2);
+        assert_eq!(routes[0].members, [base]);
+        assert_eq!(routes[1].members, [base + MMIO_LEN, base + 2 * MMIO_LEN]);
+        manager
+            .set_restore_position(base + 3 * MMIO_LEN, 8)
+            .unwrap();
+        assert!(manager.virtio_route().is_err());
+    }
+
+    #[test]
     fn test_register_too_many_devices() {
         let guest_mem = guest_memory();
         let mut arch_mem_info = arch::ArchMemoryInfo::default();
@@ -505,7 +1170,10 @@ mod tests {
                 .unwrap();
         }
         #[cfg(target_arch = "x86_64")]
-        let (irq, event) = device_manager.shared_irq.clone().unwrap();
+        let (irq, event) = {
+            let route = &device_manager.routes[device_manager.shared_irq.unwrap()];
+            (route.gsi, route.event.clone())
+        };
         let extra = device_manager.register_virtio_device(
             vm.fd(),
             guest_mem,
@@ -520,7 +1188,7 @@ mod tests {
             assert_eq!(device_manager.device_info.last().unwrap().1._irq, irq);
             assert!(Arc::ptr_eq(
                 &event,
-                &device_manager.shared_irq.as_ref().unwrap().1
+                &device_manager.routes[device_manager.shared_irq.unwrap()].event
             ));
             vm.fd().unregister_irqfd(&event, irq).unwrap();
         }
@@ -656,5 +1324,96 @@ mod tests {
         };
         assert_eq!(devices[0], (first, arch::IRQ_BASE));
         assert_eq!(devices[1], (first + MMIO_LEN, arch::IRQ_BASE + 1));
+    }
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn quiescence_route_plan_owns_ten_dedicated_notifiers_and_one_shared_line() {
+        let mut manager = MMIODeviceManager::new(&mut 0xd000_0000, IrqAllocator::new(5, 15, &[]));
+        for irq in 5..15 {
+            let index = manager.virtio_route().unwrap();
+            assert_eq!(manager.routes[index].gsi, irq);
+            assert!(!manager.routes[index].registered);
+        }
+
+        let first = manager.virtio_route().unwrap();
+        let peer = manager.virtio_route().unwrap();
+        assert_eq!(first, peer);
+        assert_eq!(manager.routes.len(), 11);
+        for dedicated in &manager.routes[..10] {
+            assert!(!Arc::ptr_eq(&dedicated.event, &manager.routes[first].event));
+        }
+        let survivor = manager.routes[first].event.clone();
+        let dropped_peer = survivor.clone();
+        dropped_peer.write(3).unwrap();
+        drop(dropped_peer);
+        survivor.write(4).unwrap();
+        assert_eq!(manager.routes[first].event.read().unwrap(), 7);
+        assert!(manager.routes.iter().all(|route| !route.registered));
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn quiescence_route_inventory_preserves_independent_legacy_producers() {
+        use crate::vmm::device_manager::legacy::PortIODeviceManager;
+        let mut legacy = PortIODeviceManager::new(
+            Arc::new(Mutex::new(devices::legacy::Cmos::new(0, 0))),
+            Vec::new(),
+            EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
+            EventFd::new(utils::eventfd::EFD_NONBLOCK).unwrap(),
+        )
+        .unwrap();
+        legacy.register_devices().unwrap();
+        let mut manager = MMIODeviceManager::new(&mut 0xd000_0000, IrqAllocator::new(5, 15, &[]));
+        manager.retain_legacy_routes(&legacy).unwrap();
+        assert_eq!(
+            manager
+                .routes
+                .iter()
+                .map(|route| route.gsi)
+                .collect::<Vec<_>>(),
+            [4, 3, 4, 3, 1]
+        );
+        assert!(manager.routes.iter().all(|route| !route.registered));
+        assert!(!Arc::ptr_eq(
+            &manager.routes[0].event,
+            &manager.routes[2].event
+        ));
+        legacy.com_evt_1.write(2).unwrap();
+        legacy.com_evt_3.write(6).unwrap();
+        assert_eq!(manager.routes[0].event.read().unwrap(), 2);
+        assert_eq!(manager.routes[2].event.read().unwrap(), 6);
+        assert!(manager.preflight_quiesce().is_ok());
+        assert!(manager.retain_legacy_routes(&legacy).is_err());
+        assert_eq!(manager.routes.len(), 5);
+    }
+
+    #[test]
+    fn quiescence_route_deadline_retains_failure_and_notifier_ownership() {
+        use polly::event_manager::{BarrierGeneration, OperationId};
+        let mut manager = MMIODeviceManager::new(&mut 0xd000_0000, IrqAllocator::new(5, 15, &[]));
+        let route = manager.virtio_route().unwrap();
+        let request = BarrierRequest {
+            key: BarrierKey {
+                operation: OperationId(8),
+                generation: BarrierGeneration(2),
+            },
+            deadline: Instant::now(),
+        };
+        manager.route_request = Some((request, RouteTransition::Fence));
+        assert!(matches!(
+            manager.poll_irq_routes(request.key).unwrap_err().fault,
+            RouteFault::Deadline
+        ));
+        assert!(matches!(
+            manager.poll_irq_routes(request.key).unwrap_err().fault,
+            RouteFault::Deadline
+        ));
+        assert!(!manager.routes[route].registered);
+        manager.routes[route].event.write(11).unwrap();
+        assert_eq!(manager.routes[route].event.read().unwrap(), 11);
+        assert_eq!(
+            manager.route_request,
+            Some((request, RouteTransition::Fence))
+        );
     }
 }

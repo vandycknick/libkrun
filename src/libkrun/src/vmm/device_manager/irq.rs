@@ -7,6 +7,10 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::vec;
 
+/// Managed x86 MMIO guests share this line at the original attachment limit.
+#[cfg(target_os = "linux")]
+pub(crate) const X86_MANAGED_MMIO_IRQ_MAX: u32 = 15;
+
 /// No more IRQs are available.
 #[derive(Debug, PartialEq, Eq)]
 pub struct IrqsExhausted;

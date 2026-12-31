@@ -316,6 +316,8 @@ enum Transition {
 }
 
 pub struct DeviceQuiescence {
+    #[cfg(target_arch = "x86_64")]
+    pub(crate) acpi_pm: Option<Arc<Mutex<devices::legacy::AcpiPm>>>,
     attachments: Vec<TransportAttachment>,
     legacy: Vec<LegacyParticipant>,
     request: Option<BarrierRequest>,
@@ -329,6 +331,8 @@ pub struct DeviceQuiescence {
 impl Default for DeviceQuiescence {
     fn default() -> Self {
         Self {
+            #[cfg(target_arch = "x86_64")]
+            acpi_pm: None,
             attachments: Vec::new(),
             legacy: Vec::new(),
             request: None,
@@ -663,6 +667,13 @@ impl DeviceQuiescence {
 
     #[cfg(any(test, not(feature = "tee")))]
     pub fn capture_legacy(&self) -> Result<Vec<LegacyState>, String> {
+        // Schema 1 predates the ACPI sleep registers. Only their reset state is implicit.
+        #[cfg(target_arch = "x86_64")]
+        if let Some(pm) = &self.acpi_pm
+            && !pm.try_lock().map_err(|_| "ACPI PM unavailable")?.is_reset()
+        {
+            return Err("non-default ACPI PM state cannot be represented in schema 1".into());
+        }
         let mut states = Vec::with_capacity(self.legacy.len());
         for participant in &self.legacy {
             if participant.identity.kind == LegacyKind::InterruptController {
