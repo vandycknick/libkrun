@@ -814,6 +814,28 @@ pub(crate) enum ControlMode {
     Managed,
 }
 
+#[cfg(unix)]
+impl ControlMode {
+    fn accepts(
+        self,
+        requirement: &crate::api::device_builders::DeviceRequirements,
+        gpu_shm_size: Option<usize>,
+    ) -> bool {
+        #[cfg(feature = "tee")]
+        let _ = gpu_shm_size;
+        match self {
+            Self::Queued => !requirement.managed_only,
+            #[cfg(not(feature = "tee"))]
+            Self::Managed => {
+                !requirement.untracked_only
+                    && !requirement.process_shareable_memory
+                    && requirement.shm_size.is_none()
+                    && gpu_shm_size.is_none()
+            }
+        }
+    }
+}
+
 pub(crate) enum StartedVm {
     Queued(Arc<Mutex<Vmm>>),
     #[cfg(all(unix, not(feature = "tee")))]
@@ -885,16 +907,7 @@ pub(crate) fn build_microvm(
     let gpu_shm_size: Option<usize> = None;
     let use_vhost_user = requirements.iter().any(|r| r.process_shareable_memory);
     #[cfg(unix)]
-    if requirements.iter().any(|r| match mode {
-        ControlMode::Queued => r.managed_only,
-        #[cfg(not(feature = "tee"))]
-        ControlMode::Managed => {
-            r.untracked_only
-                || r.process_shareable_memory
-                || r.shm_size.is_some()
-                || gpu_shm_size.is_some()
-        }
-    }) {
+    if requirements.iter().any(|r| !mode.accepts(r, gpu_shm_size)) {
         return Err(StartMicrovmError::AttachDevice(
             crate::api::ConfigurationError::invalid_arg(
                 "devices",
@@ -3206,6 +3219,157 @@ pub mod tests {
             load_initrd(&memory, GuestAddress(0), &mut file, 4096),
             Err(StartMicrovmError::InitrdLoad)
         ));
+    }
+
+    #[cfg(not(feature = "tee"))]
+    #[test]
+    fn host_memory_capabilities_exclude_external_and_shared_mappings() {
+        use crate::api::device_builders::DeviceRequirements;
+        let mode = ControlMode::Managed;
+        assert!(mode.accepts(&DeviceRequirements::default(), None));
+        assert!(!mode.accepts(&DeviceRequirements::default(), Some(0x4000)));
+        for requirement in [
+            DeviceRequirements {
+                process_shareable_memory: true,
+                ..Default::default()
+            },
+            DeviceRequirements {
+                shm_size: Some(0x4000),
+                ..Default::default()
+            },
+            DeviceRequirements {
+                untracked_only: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(!mode.accepts(&requirement, None));
+            assert!(ControlMode::Queued.accepts(&requirement, None));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn reclaim_vm(
+        memory: &GuestMemoryMmap,
+        info: &mut ArchMemoryInfo,
+        nested: bool,
+        requested: bool,
+    ) -> Vm {
+        use crate::vmm::execution::native_page_granule;
+        use arch::guest_memory::{BackingKind, MemoryDomain};
+        let mut vm = setup_vm(memory, info, nested, ControlMode::Managed).unwrap();
+        let (domain, authority, mut control) = MemoryDomain::construct(
+            memory.clone(),
+            native_page_granule().unwrap(),
+            BackingKind::Boot,
+        )
+        .unwrap();
+        vm.bind_memory_domain(domain).unwrap();
+        control.finish_untracked(authority).unwrap();
+        vm.configure_reclaim(info, requested).unwrap();
+        vm
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_reporting(vm: &Vm, expected: bool) {
+        use devices::virtio::{VirtioDevice, native_balloon::Balloon};
+        let mut balloon = Balloon::new().unwrap();
+        balloon.set_reclaim_state(vm.reclaim_state());
+        assert_eq!(balloon.avail_features() & (1 << 5) != 0, expected);
+        assert_ne!(balloon.avail_features() & (1 << 1), 0);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires an isolated code-signed process with Hypervisor entitlement"]
+    fn real_hvf_setup_qualifies_with_mapped_workload_ram() {
+        use hvf::reclaim::ReclaimQualification;
+        use vm_memory::Bytes;
+        let (memory, mut info, _, _) = default_guest_memory(128).unwrap();
+        let address = GuestAddress(info.ram_start_addr);
+        let expected = [0xa5; 0x4000];
+        memory.write_slice(&expected, address).unwrap();
+        let vm = reclaim_vm(&memory, &mut info, false, true);
+        assert_eq!(
+            vm.reclaim_state().qualification(),
+            ReclaimQualification::Passed
+        );
+        check_reporting(&vm, true);
+        let mut actual = [0; 0x4000];
+        memory.read_slice(&mut actual, address).unwrap();
+        assert_eq!(actual, expected);
+        vm.destroy().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires an isolated code-signed process with Hypervisor entitlement"]
+    fn real_hvf_remapper_without_balloon_preserves_live_memory() {
+        use vm_memory::Bytes;
+        let (memory, mut info, _, _) = default_guest_memory(128).unwrap();
+        let address = GuestAddress(info.ram_start_addr);
+        let expected = [0x5a; 0x4000];
+        memory.write_slice(&expected, address).unwrap();
+        let vm = reclaim_vm(&memory, &mut info, false, false);
+        assert!(!vm.reclaim_state().is_effective());
+        let remapper = vm.host_memory_remapper().unwrap();
+        assert!((1..=30_000).contains(&remapper.timeout_millis().unwrap()));
+        std::thread::sleep(std::time::Duration::from_secs(30));
+        // SAFETY: the VM and its registered RAM remain live through the remap.
+        unsafe { remapper.poll() }.unwrap();
+        assert!((1..=30_000).contains(&remapper.timeout_millis().unwrap()));
+        let mut actual = [0; 0x4000];
+        memory.read_slice(&mut actual, address).unwrap();
+        assert_eq!(actual, expected);
+        drop(remapper);
+        vm.destroy().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires an isolated code-signed process with Hypervisor entitlement"]
+    fn real_hvf_incompatible_provider_keeps_basic_balloon() {
+        use vm_memory::FileOffset;
+        use vmm_sys_util::tempfile::TempFile;
+        let (_, mut info, _, _) = default_guest_memory(128).unwrap();
+        let temporary = TempFile::new().unwrap();
+        let file = temporary.as_file().try_clone().unwrap();
+        let len = info.ram_last_addr - info.ram_start_addr;
+        file.set_len(len).unwrap();
+        let memory = GuestMemoryMmap::from_ranges_with_files(&[(
+            GuestAddress(info.ram_start_addr),
+            usize::try_from(len).unwrap(),
+            Some(FileOffset::new(file, 0)),
+        )])
+        .unwrap();
+        let vm = reclaim_vm(&memory, &mut info, false, true);
+        assert!(!vm.reclaim_state().is_effective());
+        assert!(vm.host_memory_remapper().is_none());
+        check_reporting(&vm, false);
+        vm.destroy().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires nested-EL2 hardware and an isolated code-signed process"]
+    fn real_hvf_nested_guest_masks_reporting_but_keeps_remapper() {
+        use vm_memory::Bytes;
+        assert!(hvf::check_nested_virt().unwrap());
+        let (memory, mut info, _, _) = default_guest_memory(128).unwrap();
+        let vm = reclaim_vm(&memory, &mut info, true, true);
+        assert!(!vm.reclaim_state().is_effective());
+        check_reporting(&vm, false);
+        let address = GuestAddress(info.ram_start_addr);
+        let expected = [0x35; 0x4000];
+        memory.write_slice(&expected, address).unwrap();
+        let remapper = vm.host_memory_remapper().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        // SAFETY: the VM and its registered RAM remain live through the remap.
+        unsafe { remapper.before_reports() }.unwrap();
+        let mut actual = [0; 0x4000];
+        memory.read_slice(&mut actual, address).unwrap();
+        assert_eq!(actual, expected);
+        drop(remapper);
+        vm.destroy().unwrap();
     }
 
     #[allow(unused)]

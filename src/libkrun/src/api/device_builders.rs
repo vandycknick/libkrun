@@ -3181,6 +3181,81 @@ impl GenerationBinding {
 mod tests {
     use crate::api::device_builders::*;
 
+    #[cfg(all(unix, not(feature = "tee")))]
+    #[test]
+    fn balloon_automatically_requests_reporting_qualification() {
+        use devices::virtio::native_balloon::BalloonMemoryPolicy;
+        let balloon = ManagedBalloonDevice::new().unwrap();
+        let requirements = balloon.requirements();
+        assert!(requirements.managed_only);
+        assert!(!requirements.untracked_only);
+        #[cfg(target_os = "macos")]
+        assert!(!requirements.replaces_guest_ram);
+        let mut device = balloon.inner.lock().unwrap();
+        device
+            .finalize_memory_policy(BalloonMemoryPolicy::Untracked)
+            .unwrap();
+        assert_eq!(
+            device.avail_features() & (1 << 5) != 0,
+            cfg!(target_os = "linux")
+        );
+    }
+
+    #[cfg(all(unix, not(feature = "tee")))]
+    #[test]
+    fn late_balloon_binding_preserves_saved_offer_and_rejects_second_policy() {
+        use arch::guest_memory::{BackingKind, MemoryDomain};
+        use devices::virtio::native_balloon::{
+            Balloon, BalloonMemoryPolicy, ReclaimBacking, ReclaimObserver, ReclaimReason,
+        };
+        use vm_memory::{GuestAddress, GuestMemoryMmap};
+        let base = Balloon::new().unwrap().avail_features() & !(1 << 5);
+        for offer in [base, base | (1 << 5)] {
+            let balloon = Arc::new(Mutex::new(Balloon::new_restore_binding(offer).unwrap()));
+            let binding = BalloonBinding::new(balloon.clone());
+            let memory = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+            let (domain, authority, mut control) =
+                MemoryDomain::construct(memory, 4096, BackingKind::RestoredPrivate).unwrap();
+            let epoch = authority.issue_epoch(1).unwrap();
+            control.finish_tracked(authority, epoch).unwrap();
+            #[cfg(target_os = "macos")]
+            let state = Arc::new(hvf::reclaim::ReclaimState::new());
+            let observer = ReclaimObserver::for_domain(
+                &domain,
+                #[cfg(target_os = "macos")]
+                state.clone(),
+            );
+            let finalize = |policy| {
+                binding.finalize(
+                    policy,
+                    observer.clone(),
+                    &domain,
+                    #[cfg(target_os = "macos")]
+                    state.clone(),
+                    #[cfg(target_os = "macos")]
+                    None,
+                )
+            };
+            finalize(BalloonMemoryPolicy::RestoredPrivate).unwrap();
+            let status = observer.status();
+            assert_eq!(status.backing, ReclaimBacking::RestoredPrivate);
+            #[cfg(target_os = "linux")]
+            {
+                assert_eq!(status.reason, ReclaimReason::None);
+                assert!(status.requested && status.effective);
+            }
+            #[cfg(target_os = "macos")]
+            {
+                assert_eq!(status.reason, ReclaimReason::RestoredPrivateMapping);
+                assert!(!status.requested && !status.effective);
+            }
+            assert_eq!(balloon.lock().unwrap().avail_features(), offer);
+            assert!(finalize(BalloonMemoryPolicy::Untracked).is_err());
+            assert_eq!(observer.status(), status);
+            assert_eq!(balloon.lock().unwrap().avail_features(), offer);
+        }
+    }
+
     #[test]
     fn rosetta_config_validates_all_owned_fields() {
         let valid = || {

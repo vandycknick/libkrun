@@ -16,7 +16,8 @@ those pages may already contain live guest allocations or device buffers.
 
 ## Automatic capabilities and terminology
 
-Attaching `BalloonDevice::new()` requests reporting qualification automatically.
+Attaching `managed::BalloonDevice::new()` to a managed VM requests reporting
+qualification automatically. Queued VMs use the upstream `BalloonDevice`.
 There is no additional `host_reclaim(true)` builder call. Balloon memory policy
 is bound after dormant device attachment and structural source selection, before
 the guest can read features. Ordinary untracked macOS VMs advertise reporting
@@ -222,7 +223,9 @@ entitlement. HVF scenarios run in isolated processes; run probe tests serially.
 ```sh
 cargo test --locked -p krun-hvf
 cargo test --locked -p krun-hvf -- --ignored --skip pressure_ --nocapture --test-threads=1
-cargo test --locked -p libkrun real_hvf_setup_qualifies_with_mapped_workload_ram -- --ignored --nocapture --test-threads=1
+cargo test --locked -p libkrun real_hvf_ -- --ignored --skip real_hvf_nested_guest --nocapture --test-threads=1
+# Only on hosts that support nested virtualization:
+cargo test --locked -p libkrun real_hvf_nested_guest -- --ignored --nocapture --test-threads=1
 cargo clippy --locked -p krun-hvf --all-targets -- -D warnings
 cargo clippy --locked -p libkrun --features net,blk --all-targets -- -D warnings
 ```
