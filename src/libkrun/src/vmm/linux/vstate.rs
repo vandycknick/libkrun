@@ -1991,7 +1991,7 @@ impl Vcpu {
         offline: bool,
         vcpu_count: u8,
     ) -> std::result::Result<(), String> {
-        let spec = VmSpec::new(self.id, vcpu_count, false, false)
+        let spec = VmSpec::new(self.id, vcpu_count, false, false, false)
             .map_err(|e| format!("fixture/CPU-model: {e:?}"))?;
         filter_cpuid(&mut self.cpuid, &spec).map_err(|e| format!("fixture/CPUID: {e:?}"))?;
         self.fd

@@ -24,6 +24,8 @@ pub mod virtio;
 pub mod windows_console;
 
 pub use self::bus::{Bus, BusDevice, BusWriteAction, Error as BusError};
+#[cfg(feature = "native-device-probe")]
+pub use crate::bus::BusAccessObserver;
 
 #[derive(Debug)]
 pub enum Error {

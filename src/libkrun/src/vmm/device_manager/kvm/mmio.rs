@@ -284,7 +284,7 @@ impl MMIODeviceManager {
     #[cfg(all(feature = "native-device-probe", target_arch = "x86_64"))]
     pub fn observe_probe_io(
         &self,
-        observer: Arc<dyn devices::bus::BusAccessObserver>,
+        observer: Arc<dyn devices::BusAccessObserver>,
     ) -> std::result::Result<(), String> {
         self.diagnostic_io_bus
             .as_ref()

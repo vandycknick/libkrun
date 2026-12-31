@@ -2513,6 +2513,11 @@ fn attach_legacy_devices(
         .map_err(Error::LegacyIOBus)
         .map_err(StartMicrovmError::Internal)?;
 
+    #[cfg(feature = "native-device-probe")]
+    mmio_device_manager
+        .bind_probe_io_bus(pio_device_manager.io_bus.clone())
+        .map_err(StartMicrovmError::GuestMemoryMmap)?;
+
     if split_irqchip {
         mmio_device_manager
             .register_mmio_ioapic(intc)

@@ -10,6 +10,7 @@ use utils::state::{Error, Reader, Writer};
 pub(crate) mod device_restore;
 mod hvf_codec;
 pub mod kvm;
+pub(crate) mod runtime;
 
 pub const EXECUTION_ABI: u32 = 1;
 pub const MAX_EXECUTION_BYTES: usize = 16 * 1024 * 1024;

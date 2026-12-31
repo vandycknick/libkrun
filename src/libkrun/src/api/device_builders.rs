@@ -2890,6 +2890,51 @@ pub(crate) struct BalloonBinding {
     balloon: Arc<Mutex<devices::virtio::native_balloon::Balloon>>,
 }
 
+#[cfg(all(unix, not(feature = "tee")))]
+impl BalloonBinding {
+    pub(crate) fn new(balloon: Arc<Mutex<devices::virtio::native_balloon::Balloon>>) -> Self {
+        Self { balloon }
+    }
+
+    pub(crate) fn finalize(
+        &self,
+        policy: devices::virtio::native_balloon::BalloonMemoryPolicy,
+        observer: devices::virtio::native_balloon::ReclaimObserver,
+        domain: &arch::guest_memory::MemoryDomain,
+        #[cfg(target_os = "macos")] state: Arc<hvf::reclaim::ReclaimState>,
+        #[cfg(target_os = "macos")] remapper: Option<Arc<hvf::remap::HostMemoryRemapper>>,
+    ) -> Result<(), String> {
+        let mut balloon = self
+            .balloon
+            .lock()
+            .map_err(|_| "balloon lock poisoned".to_string())?;
+        balloon
+            .set_reclaim_observer(observer)
+            .map_err(|error| format!("balloon reclaim observation: {error:?}"))?;
+        #[cfg(target_os = "macos")]
+        balloon.set_reclaim_state(state);
+        balloon
+            .finalize_memory_policy(policy)
+            .map_err(|error| format!("balloon memory policy: {error:?}"))?;
+        #[cfg(target_os = "macos")]
+        balloon.set_host_memory_remapper(remapper);
+        balloon.bind_reclaim_domain(domain);
+        Ok(())
+    }
+
+    #[cfg(feature = "native-device-probe")]
+    pub(crate) fn report_parked(
+        &self,
+        key: polly::event_manager::BarrierKey,
+        cpu_count: usize,
+    ) -> Result<(), String> {
+        self.balloon
+            .try_lock()
+            .map_err(|_| "report witness balloon lock unavailable")?
+            .pressure_report_parked(key, cpu_count)
+    }
+}
+
 #[cfg(unix)]
 #[derive(Clone)]
 pub(crate) struct GenerationBinding {
@@ -2898,6 +2943,20 @@ pub(crate) struct GenerationBinding {
 
 #[cfg(unix)]
 impl GenerationBinding {
+    pub(crate) fn bind(&self, vmm: &Vmm) -> Result<(), String> {
+        use devices::virtio::generation::{DEVICE_ID, DEVICE_TYPE};
+        let interrupt = vmm
+            .mmio_device_manager
+            .quiescence
+            .interrupt_binding(DEVICE_TYPE, DEVICE_ID)
+            .map_err(|error| error.to_string())?;
+        self.with(|device| {
+            device
+                .bind_interrupt(interrupt)
+                .map_err(|error| format!("{error:?}"))
+        })
+    }
+
     pub(crate) fn new(inner: Arc<Mutex<devices::virtio::generation::Generation>>) -> Self {
         Self { inner }
     }
