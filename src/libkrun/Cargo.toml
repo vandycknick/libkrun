@@ -106,3 +106,10 @@ path = "examples/native_execution_probe.rs"
 required-features = ["native-execution-probe"]
 test = false
 bench = false
+
+[[example]]
+name = "native-device-probe"
+path = "examples/native_device_probe.rs"
+required-features = ["blk", "net"]
+test = false
+bench = false

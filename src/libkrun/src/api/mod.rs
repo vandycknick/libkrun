@@ -23,6 +23,9 @@ pub mod native_control_probe;
     not(feature = "tee")
 ))]
 pub mod native_execution_probe;
+#[cfg(native_device_driver)]
+#[doc(hidden)]
+pub use crate::api::vmm_builder::native_device_probe;
 pub(crate) mod payload;
 pub(crate) mod vmm_builder;
 

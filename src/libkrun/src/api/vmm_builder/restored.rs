@@ -785,7 +785,7 @@ impl<'a> Vmm<'a> {
 /// Restore parks the ingress fence before the owner exists, and role changes
 /// are refused under a fence, so the owner registers directly with its
 /// fence-exempt roles instead of the cold path's register-then-retag.
-fn register_owner_roles(
+pub(crate) fn register_owner_roles(
     events: &mut EventManager,
     owner: Arc<Mutex<dyn Subscriber>>,
     control: Pollable,

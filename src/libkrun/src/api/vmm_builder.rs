@@ -1,3 +1,6 @@
+#[cfg(native_device_driver)]
+#[doc(hidden)]
+pub mod native_device_probe;
 #[cfg(all(
     not(any(feature = "tee", feature = "aws-nitro")),
     any(
@@ -9,6 +12,7 @@
     )
 ))]
 pub(crate) mod restored;
+
 use std::marker::PhantomData;
 #[cfg(not(target_os = "windows"))]
 use std::os::fd::{AsRawFd, BorrowedFd};

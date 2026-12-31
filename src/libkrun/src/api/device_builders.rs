@@ -207,7 +207,7 @@ impl<'ctx, 'vmm> AttachContext<'ctx, 'vmm> {
             .to_owned();
         self.register_named(name, device)
     }
-    fn register_named(
+    pub(crate) fn register_named(
         &mut self,
         id: String,
         device: Arc<Mutex<dyn VirtioDevice>>,
@@ -423,7 +423,7 @@ pub trait AttachDevice<'vmm>: sealed::Device + Send + 'vmm {
     -> Result<(), ConfigurationError>;
 }
 
-mod sealed {
+pub(crate) mod sealed {
     use super::{ConfigurationError, DeviceRequirements, EventManager, IrqChip, Vmm};
 
     pub trait Device {}
