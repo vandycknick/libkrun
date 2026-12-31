@@ -103,6 +103,12 @@ macro_rules! arm64_sys_reg {
 arm64_sys_reg!(MPIDR_EL1, 3, 0, 0, 0, 5);
 // KVM_REG_ARM_TIMER_CNT in arch/arm64/include/uapi/asm/kvm.h.
 arm64_sys_reg!(TIMER_CNT, 3, 3, 14, 3, 2);
+// The KVM ABI historically swaps the architectural CNT and CVAL encodings.
+arm64_sys_reg!(TIMER_CVAL, 3, 3, 14, 0, 2);
+arm64_sys_reg!(TIMER_CTL, 3, 3, 14, 3, 1);
+pub const KVM_REG_ARM_TIMER_CNT: u64 = TIMER_CNT;
+pub const KVM_REG_ARM_TIMER_CVAL: u64 = TIMER_CVAL;
+pub const KVM_REG_ARM_TIMER_CTL: u64 = TIMER_CTL;
 
 /// Configure core registers for a given CPU.
 ///
