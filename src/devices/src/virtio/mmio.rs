@@ -89,6 +89,11 @@ impl MmioTransportState {
                     crate::virtio::rng::device::RNG_STATE_MAGIC,
                     crate::virtio::rng::device::RNG_STATE_SCHEMA,
                 ),
+                #[cfg(feature = "blk")]
+                TYPE_BLOCK => (
+                    crate::virtio::block::device::BLOCK_STATE_MAGIC,
+                    crate::virtio::block::device::BLOCK_STATE_SCHEMA,
+                ),
                 TYPE_CONSOLE => (
                     crate::virtio::console::state::CONSOLE_STATE_MAGIC,
                     crate::virtio::console::state::CONSOLE_STATE_SCHEMA,
@@ -235,7 +240,7 @@ impl MmioInterrupt {
         Ok(Self::with_event(intc, log_target, Arc::new(event)))
     }
 
-    fn with_event(intc: IrqChip, log_target: String, event: Arc<EventFd>) -> Self {
+    pub(crate) fn with_event(intc: IrqChip, log_target: String, event: Arc<EventFd>) -> Self {
         Self(Arc::new(MmioInterruptInner {
             log_target,
             status: Mutex::new(0),
@@ -274,7 +279,7 @@ impl MmioInterrupt {
         *self.0.status.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn event(&self) -> &EventFd {
+    pub(crate) fn event(&self) -> &EventFd {
         &self.0.event
     }
 
@@ -380,15 +385,6 @@ impl InterruptHandler for MmioInterrupt {
 }
 
 impl InterruptTransport {
-    #[cfg(all(test, feature = "blk", target_os = "linux", target_arch = "x86_64"))]
-    pub(crate) fn with_completion_event(intc: IrqChip) -> (Self, EventFd) {
-        let interrupt = MmioInterrupt::new(intc, "block test".into()).unwrap();
-        (
-            interrupt.device_interrupt(),
-            interrupt.event().try_clone().unwrap(),
-        )
-    }
-
     pub fn new(intc: IrqChip, log_target: String) -> Result<Self, CreateMmioTransportError> {
         Ok(MmioInterrupt::new(intc, log_target)?.device_interrupt())
     }
