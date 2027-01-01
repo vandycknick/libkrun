@@ -49,6 +49,10 @@ impl KvmIoapic {
 }
 
 impl IrqChipT for KvmIoapic {
+    fn uses_irqfd_pulses(&self) -> bool {
+        true
+    }
+
     fn execution_state_supported(&self) -> bool {
         true
     }
