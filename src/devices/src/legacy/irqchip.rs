@@ -16,6 +16,15 @@ pub struct IrqChipDevice {
 }
 
 impl IrqChipDevice {
+    pub(crate) fn uses_irqfd_pulses(&self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.inner.uses_irqfd_pulses()
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        false
+    }
+
     pub fn execution_state_supported(&self) -> bool {
         self.inner.execution_state_supported()
     }
@@ -148,6 +157,11 @@ impl AIADevice for IrqChipDevice {
 
 #[cfg(target_arch = "x86_64")]
 pub trait IrqChipT: BusDevice {
+    /// Only non-resampling irqfds can acknowledge without lowering a line.
+    fn uses_irqfd_pulses(&self) -> bool {
+        false
+    }
+
     fn execution_state_supported(&self) -> bool {
         false
     }

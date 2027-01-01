@@ -12,7 +12,7 @@ use std::sync::atomic::AtomicU64;
 
 use std::fmt::{Display, Formatter};
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::task::Poll;
 use std::time::Instant;
@@ -228,15 +228,17 @@ pub struct MmioIrqProbeSnapshot {
     pub overflow: bool,
 }
 
+enum InterruptStatus {
+    // An irqfd pulse has no line level. ACK only clears this device's cause bits.
+    Irqfd(AtomicUsize),
+    // Keep status and line updates in one critical section. A stale ACK must
+    // never lower the line after another thread has raised a new interrupt.
+    Controller(Mutex<usize>),
+}
+
 struct MmioInterruptInner {
     log_target: String,
-    // Guards the device's interrupt status bits together with the irqchip's
-    // IRQ line level: `status` and the line level must be updated as a
-    // single atomic step, otherwise a concurrent `try_signal()`/`interrupt()`
-    // (raising a new interrupt) can race with `on_ack()` (deciding to lower
-    // the line because it last observed `status == 0`), leaving the line low
-    // while `status` is non-zero.
-    status: Mutex<usize>,
+    status: InterruptStatus,
     config_generation: AtomicU32,
     notification_failed: AtomicBool,
     #[cfg(feature = "native-device-probe")]
@@ -256,9 +258,15 @@ impl MmioInterrupt {
     }
 
     pub(crate) fn with_event(intc: IrqChip, log_target: String, event: Arc<EventFd>) -> Self {
+        // Fall back to serialized delivery if the controller is busy during setup.
+        let status = if intc.try_lock().is_ok_and(|chip| chip.uses_irqfd_pulses()) {
+            InterruptStatus::Irqfd(AtomicUsize::new(0))
+        } else {
+            InterruptStatus::Controller(Mutex::new(0))
+        };
         Self(Arc::new(MmioInterruptInner {
             log_target,
-            status: Mutex::new(0),
+            status,
             config_generation: AtomicU32::new(0),
             notification_failed: AtomicBool::new(false),
             #[cfg(feature = "native-device-probe")]
@@ -291,7 +299,10 @@ impl MmioInterrupt {
     }
 
     pub fn status(&self) -> usize {
-        *self.0.status.lock().unwrap_or_else(|e| e.into_inner())
+        match &self.0.status {
+            InterruptStatus::Irqfd(bits) => bits.load(Ordering::SeqCst),
+            InterruptStatus::Controller(bits) => *bits.lock().unwrap_or_else(|e| e.into_inner()),
+        }
     }
 
     pub(crate) fn event(&self) -> &EventFd {
@@ -311,16 +322,24 @@ impl MmioInterrupt {
         *self.0.irq_line.lock().unwrap_or_else(|e| e.into_inner()) = Some(irq_line);
     }
 
-    fn publish_cause(&self, cause: u32) -> MutexGuard<'_, usize> {
+    fn publish_cause(&self, cause: u32) -> Option<MutexGuard<'_, usize>> {
         #[cfg(feature = "native-device-probe")]
         let mut held = self.0.probe.lock_held_ack_mask();
-        let mut status = self.0.status.lock().unwrap_or_else(|e| e.into_inner());
         #[cfg(feature = "native-device-probe")]
         {
             *held &= !cause;
         }
-        *status |= cause as usize;
-        status
+        match &self.0.status {
+            InterruptStatus::Irqfd(bits) => {
+                bits.fetch_or(cause as usize, Ordering::SeqCst);
+                None
+            }
+            InterruptStatus::Controller(bits) => {
+                let mut status = bits.lock().unwrap_or_else(|e| e.into_inner());
+                *status |= cause as usize;
+                Some(status)
+            }
+        }
     }
 
     fn signal<E>(&self, cause: u32, notify: impl FnOnce() -> Result<(), E>) -> Result<(), E> {
@@ -350,26 +369,26 @@ impl MmioInterrupt {
     }
 
     fn reset_status(&self) {
-        *self.0.status.lock().unwrap_or_else(|e| e.into_inner()) = 0;
+        match &self.0.status {
+            InterruptStatus::Irqfd(bits) => bits.store(0, Ordering::SeqCst),
+            InterruptStatus::Controller(bits) => {
+                *bits.lock().unwrap_or_else(|e| e.into_inner()) = 0
+            }
+        }
         self.0.notification_failed.store(false, Ordering::SeqCst);
     }
 
-    /// Must be called whenever the guest writes to VIRTIO_MMIO_INTERRUPT_ACK,
-    /// with `acked` set to the bits the guest is acknowledging. Clears those
-    /// bits from `status` and, if the status register is now fully clear,
-    /// explicitly de-asserts the IRQ line, all under the same lock so that a
-    /// concurrent `try_signal()`/`interrupt()` can never observe or produce
-    /// a `status`/line-level mismatch (see `MmioInterruptInner::status`).
-    ///
-    /// De-asserting the line is a no-op for irqchip backends that deliver
-    /// interrupts as one-shot pulses through `register_irqfd()` (the
-    /// default `IrqChipT::clear_irq()` implementation), since those backends
-    /// do not track a persistent line level. It matters for backends that
-    /// use a direct, level-based injection (currently only riscv64's
-    /// `KvmAia`), mirroring how QEMU's `virtio_mmio_update_irq()` recomputes
-    /// and re-asserts the IRQ line's level on every ack.
+    /// A pulse can be acknowledged while the issuing eventfd write is still in
+    /// flight. A level-triggered controller such as KvmAia must serialize the
+    /// last ACK and line deassertion with the next signal.
     pub(crate) fn on_ack(&self, acked: u32) -> Result<(), crate::Error> {
-        let mut guard = self.0.status.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = match &self.0.status {
+            InterruptStatus::Irqfd(bits) => {
+                bits.fetch_and(!(acked as usize), Ordering::SeqCst);
+                return Ok(());
+            }
+            InterruptStatus::Controller(bits) => bits.lock().unwrap_or_else(|e| e.into_inner()),
+        };
         *guard &= !(acked as usize);
         if *guard == 0 {
             self.intc()
@@ -1375,12 +1394,15 @@ impl MmioTransport {
             .config_generation
             .store(state.config_generation, Ordering::SeqCst);
         self.shm_region_select = state.shm_region_select;
-        *self
-            .interrupt
-            .0
-            .status
-            .lock()
-            .map_err(|_| ProviderFault::DeviceLock)? = state.interrupt_status as usize;
+        match &self.interrupt.0.status {
+            InterruptStatus::Irqfd(bits) => {
+                bits.store(state.interrupt_status as usize, Ordering::SeqCst)
+            }
+            InterruptStatus::Controller(bits) => {
+                *bits.lock().map_err(|_| ProviderFault::DeviceLock)? =
+                    state.interrupt_status as usize;
+            }
+        }
         self.quiesced_active = state.activated;
         Ok(())
     }
@@ -1952,6 +1974,111 @@ pub(crate) mod tests {
         );
     }
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    fn irqfd_chip() -> IrqChip {
+        use crate::legacy::{IrqChipDevice, KvmIoapic};
+        Arc::new(Mutex::new(IrqChipDevice::new(Box::new(KvmIoapic {}))))
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    #[test]
+    fn irqfd_pulses_share_the_event_but_keep_independent_causes() {
+        let chip = irqfd_chip();
+        let event = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let first = MmioInterrupt::with_event(chip.clone(), "first".into(), event.clone());
+        let second = MmioInterrupt::with_event(chip, "second".into(), event.clone());
+        assert!(matches!(first.0.status, InterruptStatus::Irqfd(_)));
+        first.device_interrupt().try_signal_used_queue().unwrap();
+        first.try_signal_config_change().unwrap();
+        second.try_signal_config_change().unwrap();
+        assert_eq!(event.read().unwrap(), 3);
+        first.on_ack(VIRTIO_MMIO_INT_CONFIG).unwrap();
+        assert_eq!(first.status(), VIRTIO_MMIO_INT_VRING as usize);
+        first.reset_status();
+        assert_eq!(first.status(), 0);
+        assert_eq!(second.status(), VIRTIO_MMIO_INT_CONFIG as usize);
+        second.on_ack(VIRTIO_MMIO_INT_CONFIG).unwrap();
+        assert_eq!(second.status(), 0);
+        assert_eq!(event.read().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    #[test]
+    fn irqfd_failed_pulse_keeps_cause_and_failure_until_ack_and_reset() {
+        let event = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let interrupt = MmioInterrupt::with_event(irqfd_chip(), "full".into(), event.clone());
+        event.write(u64::MAX - 1).unwrap();
+        let error = interrupt.try_signal_config_change().unwrap_err();
+        assert!(
+            matches!(error, crate::Error::FailedSignalingUsedQueue(e) if e.kind() == io::ErrorKind::WouldBlock)
+        );
+        assert_eq!(interrupt.status(), VIRTIO_MMIO_INT_CONFIG as usize);
+        interrupt.on_ack(VIRTIO_MMIO_INT_CONFIG).unwrap();
+        assert_eq!(interrupt.status(), 0);
+        assert!(interrupt.0.notification_failed.load(Ordering::SeqCst));
+        interrupt.reset_status();
+        assert!(!interrupt.0.notification_failed.load(Ordering::SeqCst));
+        assert_eq!(event.read().unwrap(), u64::MAX - 1);
+    }
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+    #[test]
+    fn irqfd_restore_reinstates_pending_causes_without_another_pulse() {
+        use polly::event_manager::{BarrierGeneration, OperationId};
+        use std::time::Duration;
+
+        let memory = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x4000)]).unwrap();
+        let event = Arc::new(EventFd::new(EFD_NONBLOCK).unwrap());
+        let mut transport = MmioTransport::with_interrupt_event(
+            memory,
+            irqfd_chip(),
+            Arc::new(Mutex::new(Rng::new().unwrap())),
+            event.clone(),
+        )
+        .unwrap();
+        transport.set_attachment_address(0x1000).unwrap();
+        transport.set_irq_line(15);
+        transport.interrupt.try_signal_config_change().unwrap();
+        assert_eq!(event.read().unwrap(), 1);
+        let request = BarrierRequest {
+            key: BarrierKey {
+                operation: OperationId(1),
+                generation: BarrierGeneration(1),
+            },
+            deadline: Instant::now() + Duration::from_secs(1),
+        };
+        transport.begin_quiesce(request).unwrap();
+        assert!(transport.poll_quiesce(request.key).unwrap().is_ready());
+        let saved = transport.capture_transport(request.key).unwrap();
+        assert_eq!(saved.interrupt_status, VIRTIO_MMIO_INT_CONFIG);
+        transport.interrupt.reset_status();
+        transport.apply_transport(&saved).unwrap();
+        assert_eq!(
+            transport.interrupt.status(),
+            VIRTIO_MMIO_INT_CONFIG as usize
+        );
+        assert_eq!(event.read().unwrap_err().kind(), io::ErrorKind::WouldBlock);
+    }
+
+    #[test]
+    fn controller_serializes_status_through_notification() {
+        let interrupt =
+            MmioInterrupt::new(DummyIrqChip::new().into(), "controller".into()).unwrap();
+        let InterruptStatus::Controller(status) = &interrupt.0.status else {
+            panic!("unexpected pulse delivery");
+        };
+        interrupt
+            .signal(VIRTIO_MMIO_INT_VRING, || {
+                assert!(matches!(status.try_lock(), Err(TryLockError::WouldBlock)));
+                interrupt.event().write(1)
+            })
+            .unwrap();
+        assert_eq!(interrupt.event().read().unwrap(), 1);
+        assert_eq!(interrupt.status(), VIRTIO_MMIO_INT_VRING as usize);
+        interrupt.on_ack(VIRTIO_MMIO_INT_VRING).unwrap();
+        assert_eq!(interrupt.status(), 0);
+    }
+
     #[test]
     fn test_bus_device_read() {
         let m = RuntimeGuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
@@ -2007,7 +2134,7 @@ pub(crate) mod tests {
         d.read(0, 0x44, &mut buf[..]);
         assert_eq!(read_le_u32(&buf[..]), false as u32);
 
-        *d.interrupt.0.status.lock().unwrap() = 111;
+        drop(d.interrupt.publish_cause(111));
         d.read(0, 0x60, &mut buf[..]);
         assert_eq!(read_le_u32(&buf[..]), 111);
 
@@ -2165,7 +2292,7 @@ pub(crate) mod tests {
                 | device_status::DRIVER_OK,
         );
 
-        *d.interrupt.0.status.lock().unwrap() = 0b10_1010;
+        drop(d.interrupt.publish_cause(0b10_1010));
         write_le_u32(&mut buf[..], 0b111);
         d.write(0, 0x64, &buf[..]);
         assert_eq!(d.interrupt.status(), 0b10_1000);
